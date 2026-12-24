@@ -27,7 +27,8 @@ while [ $# -gt 0 ]; do
   shift
 done
 trap 'exit 0' INT
-[ -f "$HOME_DIR/refuse" ] && { rm "$HOME_DIR/refuse"; echo "2026-12-24T13:00:00.1Z ERROR EchoVRCE refused the sign-in"; exit 0; }
+echo "$* $ERS_UPSTREAM" > "$HOME_DIR/started"
+[ -f "$HOME_DIR/refuse" ] && { rm "$HOME_DIR/refuse"; echo "2026-12-24T13:00:00.1Z ERROR the backend refused the first game server: none will try again (fix the setup, then restart the server) instance=0 reason=\"no guild\""; while :; do sleep 0.05; done; }
 echo "2026-12-24T13:00:00.1Z DEBUG registered instance=0 server_id=77 external_ip=192.0.2.7"
 echo "2026-12-24T13:00:00.1Z  INFO hello"
 [ -f "$HOME_DIR/status-src" ] && cp "$HOME_DIR/status-src" "$st"
@@ -75,10 +76,10 @@ func start(t *testing.T, change func(*Options)) (*Supervisor, *lockedBuffer) {
 	use(t, store, "v0.8.4")
 	t.Setenv("HOME_DIR", home)
 	o := Options{Instance: "echo-1", StoreDir: store, Home: home, Port: 6792, Console: out, Poll: 20 * time.Millisecond,
-		StopTimeout: 5 * time.Second, SignInPoll: 10 * time.Millisecond, ControlFile: filepath.Join(home, "control")}
-	if err := auth.WriteAccount(home, auth.Account{RefreshToken: "r", Username: "host"}); err != nil {
-		t.Fatal(err)
-	}
+		StopTimeout: 5 * time.Second, ControlFile: filepath.Join(home, "control")}
+	o.Account = auth.Account{DiscordID: "100000000000000001", Password: "right&1"}
+	srv := backend(t)
+	o.Auth = &auth.Client{HTTPURI: srv.URL}
 	if change != nil {
 		change(&o)
 	}
@@ -168,47 +169,70 @@ func TestFollowsTheMatch(t *testing.T) {
 	})
 }
 
-// Without a sign-in the server shows a link, waits, and keeps what it gets; a
-// refused one asks again.
-func TestSignIn(t *testing.T) {
-	mux := http.NewServeMux()
-	var mu sync.Mutex
-	asked, approved := 0, false
-	mux.HandleFunc("/v2/rpc/device/auth/request", func(w http.ResponseWriter, _ *http.Request) {
-		mu.Lock()
-		defer mu.Unlock()
-		asked++
-		w.Write([]byte(`{"code":"AJ52","expires_in":300}`))
-	})
-	mux.HandleFunc("/v2/rpc/device/auth/poll", func(w http.ResponseWriter, _ *http.Request) {
-		mu.Lock()
-		defer mu.Unlock()
-		if !approved {
-			w.Write([]byte(`{"status":"pending"}`))
+// backend takes the password "right&1" only.
+func backend(t *testing.T) *httptest.Server {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var in map[string]string
+		_ = json.NewDecoder(r.Body).Decode(&in)
+		if in["password"] != "right&1" {
+			w.WriteHeader(http.StatusUnauthorized)
 			return
 		}
-		json.NewEncoder(w).Encode(map[string]any{"status": "verified", "access_token": "e30.eyJ1aWQiOiJ1LTEiLCJ1c24iOiJob3N0In0.x", "refresh_token": "r-2", "refresh_token_expires_in": 100})
-	})
-	srv := httptest.NewServer(mux)
-	defer srv.Close()
+		w.Write([]byte(`{"token":"e30.eyJ1c24iOiJob3N0In0.x"}`))
+	}))
+	t.Cleanup(srv.Close)
+	return srv
+}
+
+// The server registers with the account, which is in its environment only.
+func TestSignIn(t *testing.T) {
 	var home string
-	s, out := start(t, func(o *Options) {
-		home = o.Home
-		os.Remove(filepath.Join(home, auth.AccountFile))
-		o.Auth = &auth.Client{HTTPURI: srv.URL, HTTPKey: "key"}
-	})
-	eventually(t, "the link", out, func() bool { return s.Status().SignInURL == "https://echovrce.com/device?code=AJ52" })
-	mu.Lock()
-	approved = true
-	mu.Unlock()
+	s, out := start(t, func(o *Options) { home = o.Home })
 	eventually(t, "registered", out, registered(s))
-	if a, _ := auth.ReadAccount(home); a.RefreshToken != "r-2" || a.Username != "host" || a.API != srv.URL+"/v2" {
-		t.Errorf("account %+v", a)
+	if s.Status().Account != "host" {
+		t.Errorf("account %q", s.Status().Account)
 	}
-	os.WriteFile(filepath.Join(home, "refuse"), nil, 0o644)
+	b, _ := os.ReadFile(filepath.Join(home, "started"))
+	if !strings.Contains(string(b), "/serverdb?discordid=100000000000000001&password=right%261") {
+		t.Errorf("started with %s", b)
+	}
+	if args := strings.Join(s.args(), " "); strings.Contains(args, "password") || strings.Contains(out.String(), "right") {
+		t.Errorf("the password shows: %s\n%s", args, out)
+	}
+}
+
+// A missing or refused account is said on the console, and nothing starts.
+func TestBadAccount(t *testing.T) {
+	for want, acc := range map[string]auth.Account{
+		"Set EVR_DISCORD_ID and EVR_PASSWORD": {},
+		"did not accept the Discord ID":       {DiscordID: "100000000000000001", Password: "wrong"},
+		"17 to 20 digits":                     {DiscordID: "me", Password: "right&1"},
+	} {
+		s, out := start(t, func(o *Options) { o.Account = acc })
+		eventually(t, want, out, func() bool {
+			st := s.Status()
+			return strings.Contains(out.String(), want) && st.State == status.StateFailed && st.Reason == ReasonSignIn && st.PID == 0
+		})
+	}
+}
+
+// EchoVRCE not answering says nothing about the account: the server starts.
+func TestBackendDown(t *testing.T) {
+	s, out := start(t, func(o *Options) { o.Auth = &auth.Client{HTTPURI: "http://127.0.0.1:1"} })
+	eventually(t, "registered", out, registered(s))
+	if !strings.Contains(out.String(), "starting anyway") {
+		t.Errorf("console: %s", out)
+	}
+}
+
+// Echo-RS gives up on a refused registration: the supervisor says why.
+func TestRefused(t *testing.T) {
+	s, out := start(t, func(o *Options) { os.WriteFile(filepath.Join(o.Home, "refuse"), nil, 0o644) })
+	eventually(t, "the refusal", out, func() bool {
+		return strings.Contains(out.String(), "EchoVRCE refused the server: no guild") && s.Status().Reason == ReasonRegistration
+	})
 	s.Restart()
-	eventually(t, "a second code", out, func() bool { mu.Lock(); defer mu.Unlock(); return asked == 2 })
-	eventually(t, "registered again", out, registered(s))
+	eventually(t, "registered", out, registered(s))
 }
 
 func TestMissingVersion(t *testing.T) {

@@ -60,13 +60,13 @@ type Options struct {
 	AllocateOnly bool // stay out of public matchmaking
 	ExtraArgs    []string
 
-	Auth *auth.Client // signs the server in; default the public backend
+	Account auth.Account // the EchoVRCE account the server registers with
+	Auth    *auth.Client // checks it; default the public backend
 
 	RegisterTimeout time.Duration // start → registered; default 180s
 	StopTimeout     time.Duration // Ctrl+C → hard kill; default 25s
 	Heartbeat       time.Duration // status rewrite interval; default 15s
 	Poll            time.Duration // how often the status file and the store are read; default 2s
-	SignInPoll      time.Duration // how often an unapproved code is asked about; default 3s
 
 	// Console receives the supervisor's own lines and the server lines Filter keeps.
 	Console io.Writer
@@ -88,7 +88,6 @@ func (o *Options) defaults() {
 	set(&o.StopTimeout, 25*time.Second)
 	set(&o.Heartbeat, 15*time.Second)
 	set(&o.Poll, 2*time.Second)
-	set(&o.SignInPoll, 3*time.Second)
 	if o.Runtime == "" {
 		o.Runtime = echors.CurrentLink
 	}
@@ -99,7 +98,7 @@ func (o *Options) defaults() {
 		o.TickRate = 120
 	}
 	if o.Auth == nil {
-		o.Auth = &auth.Client{HTTPURI: auth.DefaultHTTPURI}
+		o.Auth = &auth.Client{}
 	}
 	if o.Console == nil {
 		o.Console = os.Stdout
@@ -117,6 +116,7 @@ type Supervisor struct {
 	st      status.Status
 	proc    *os.Process
 	stdin   io.Writer
+	checked bool // EchoVRCE took the account
 	drained bool // the running server was told to end once it is empty
 	restart chan struct{}
 	out     sync.Mutex
@@ -191,7 +191,8 @@ func (s *Supervisor) Run(ctx context.Context) error {
 			if ctx.Err() != nil {
 				break
 			}
-			s.fail(status.StateBackoff, ReasonSignIn, err.Error(), backoff)
+			s.logf("%v; trying again in %s", err, backoff)
+			s.fail(status.StateFailed, ReasonSignIn, err.Error(), backoff)
 			s.wait(ctx, backoff)
 			backoff = min(backoff*2, 5*time.Minute)
 			continue
@@ -217,8 +218,6 @@ func (s *Supervisor) Run(ctx context.Context) error {
 		switch {
 		case res.clean:
 			s.logf("the server ended (code %d); starting it again", res.code)
-		case res.reason == ReasonSignIn:
-			s.logf("EchoVRCE no longer takes this server's sign-in; it needs a new code")
 		default:
 			w := backoff
 			backoff = min(backoff*2, 5*time.Minute)
@@ -233,7 +232,7 @@ func (s *Supervisor) Run(ctx context.Context) error {
 		s.update(func(st *status.Status) { st.Restarts++ })
 	}
 	s.update(func(st *status.Status) {
-		st.State, st.PID, st.NextStart, st.SignInURL, st.SignInExpires = status.StateStopped, 0, time.Time{}, "", time.Time{}
+		st.State, st.PID, st.NextStart = status.StateStopped, 0, time.Time{}
 	})
 	s.logf("stopped")
 	return nil
@@ -242,7 +241,6 @@ func (s *Supervisor) Run(ctx context.Context) error {
 func (s *Supervisor) fail(state status.State, reason, detail string, wait time.Duration) {
 	s.update(func(st *status.Status) {
 		st.State, st.Reason, st.LastError, st.NextStart = state, reason, detail, time.Now().Add(wait).UTC()
-		st.SignInURL, st.SignInExpires = "", time.Time{}
 	})
 }
 
@@ -254,67 +252,32 @@ func (s *Supervisor) wait(ctx context.Context, d time.Duration) {
 	}
 }
 
-// signIn makes sure the account file holds a sign-in: the one it has, one nEVR
-// left behind, or a new one from a code the host approves. It waits for the
-// approval as long as it takes, with a new code whenever one runs out.
+// signIn checks the account before Echo-RS starts with it, which doesn't say
+// when EchoVRCE refuses one. When EchoVRCE can't be asked the server starts all
+// the same: Echo-RS keeps trying.
 func (s *Supervisor) signIn(ctx context.Context) error {
-	if s.o.Backend != BackendEchoVRCE {
+	if s.o.Backend != BackendEchoVRCE || s.checked {
 		return nil
 	}
-	if a, err := auth.ReadAccount(s.o.Home); err == nil && a.RefreshToken != "" {
-		s.update(func(st *status.Status) { st.Account = a.Username })
+	if err := s.o.Account.Validate(); err != nil {
+		if errors.Is(err, auth.ErrNoAccount) {
+			return fmt.Errorf("%w. Set EVR_DISCORD_ID and EVR_PASSWORD", err)
+		}
+		return err
+	}
+	in, err := s.o.Auth.Login(ctx, s.o.Account)
+	if errors.Is(err, auth.ErrBadCredentials) {
+		return err
+	}
+	if err != nil {
+		if ctx.Err() == nil {
+			s.logf("%v; starting anyway", err)
+		}
 		return nil
-	} else if errors.Is(err, os.ErrNotExist) {
-		if a, ok := auth.FromNevr(s.o.Home); ok {
-			s.logf("taking over the sign-in this server had with nEVR")
-			return s.keep(a)
-		}
 	}
-	for {
-		code, err := s.o.Auth.RequestDevice(ctx)
-		if err != nil {
-			return fmt.Errorf("asking EchoVRCE for a sign-in code: %w", err)
-		}
-		expires := code.Expires.UTC()
-		s.update(func(st *status.Status) {
-			st.State, st.SignInURL, st.SignInExpires, st.Reason, st.LastError, st.NextStart = status.StateAwaitingApproval, code.URL(), expires, "", "", time.Time{}
-		})
-		s.logf("approve this server: open %s and sign in with the host account by %s UTC (a new code follows if this one runs out)", code.URL(), expires.Format("15:04"))
-		wctx, cancel := context.WithDeadline(ctx, code.Expires)
-		linked, err := s.o.Auth.WaitDevice(wctx, code, s.o.SignInPoll)
-		cancel()
-		if ctx.Err() != nil {
-			return ctx.Err()
-		}
-		if errors.Is(err, auth.ErrDeviceExpired) || errors.Is(err, context.DeadlineExceeded) {
-			continue
-		}
-		if err != nil {
-			return fmt.Errorf("waiting for the sign-in code's approval: %w", err)
-		}
-		a := auth.Account{RefreshToken: linked.Session.RefreshToken, Username: linked.Session.Username}
-		if id, err := s.o.Auth.DiscordID(ctx, linked.Session); err == nil {
-			a.DiscordID = id
-		}
-		s.logf("signed in as %s", a.Username)
-		return s.keep(a)
-	}
-}
-
-func (s *Supervisor) keep(a auth.Account) error {
-	if s.o.Auth.HTTPURI != auth.DefaultHTTPURI {
-		a.API = strings.TrimRight(s.o.Auth.HTTPURI, "/") + "/v2"
-		a.HTTPKey = s.o.Auth.HTTPKey
-		if a.HTTPKey == "" {
-			a.HTTPKey = auth.DefaultHTTPKey
-		}
-	}
-	if err := auth.WriteAccount(s.o.Home, a); err != nil {
-		return fmt.Errorf("keeping the sign-in: %w", err)
-	}
-	s.update(func(st *status.Status) {
-		st.State, st.Account, st.SignInURL, st.SignInExpires = status.StateStarting, a.Username, "", time.Time{}
-	})
+	s.checked = true
+	s.logf("signed in as %s", in.Username)
+	s.update(func(st *status.Status) { st.Account = in.Username })
 	return nil
 }
 
@@ -349,10 +312,7 @@ func (s *Supervisor) args() []string {
 		a = append(a, "--backend", "builtin", "--min-idle", "2", "--max-instances", "2")
 	} else {
 		// One game server on the one port this instance has.
-		a = append(a, "--backend", "nakama", "--account-file", home(auth.AccountFile), "--min-idle", "1", "--max-instances", "1")
-		if s.o.Upstream != "" {
-			a = append(a, "--upstream", s.o.Upstream)
-		}
+		a = append(a, "--backend", "nakama", "--min-idle", "1", "--max-instances", "1")
 		if len(s.o.Regions) > 0 {
 			a = append(a, "--region", strings.Join(s.o.Regions, ","))
 		}
@@ -383,6 +343,10 @@ func (s *Supervisor) runOnce(ctx context.Context) result {
 	cmd := exec.Command(bin, s.args()...)
 	cmd.Dir = s.o.Home
 	cmd.Env = append(os.Environ(), "NO_COLOR=1")
+	if s.o.Backend == BackendEchoVRCE {
+		// Not an argument: it holds the password.
+		cmd.Env = append(cmd.Env, "ERS_UPSTREAM="+s.o.Account.Upstream(s.o.Upstream))
+	}
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
 	stdin, err := cmd.StdinPipe()
 	if err != nil {
@@ -443,7 +407,7 @@ func (s *Supervisor) runOnce(ctx context.Context) result {
 	defer poll.Stop()
 	var tr match.Tracker
 	defer func() { s.finish(&tr) }()
-	done := ctx.Done()
+	done, stopping := ctx.Done(), false
 	for {
 		select {
 		case raw, ok := <-lines:
@@ -452,11 +416,17 @@ func (s *Supervisor) runOnce(ctx context.Context) result {
 				continue
 			}
 			line(raw)
+			if res.reason == ReasonRegistration && done != nil && !stopping {
+				stopping = true // it would not try again by itself
+				_ = cmd.Process.Signal(syscall.SIGINT)
+				kill.Reset(s.o.StopTimeout)
+			}
 		case <-poll.C:
 			s.follow(&tr)
 			s.switchVersion(version)
 		case <-register.C:
-			if !res.registered && done != nil {
+			if !res.registered && done != nil && !stopping {
+				stopping = true
 				res.reason, res.detail = ReasonRegistration, fmt.Sprintf("EchoVRCE did not take the registration within %s", s.o.RegisterTimeout)
 				_ = cmd.Process.Signal(syscall.SIGINT)
 				kill.Reset(s.o.StopTimeout)
@@ -486,12 +456,6 @@ func (s *Supervisor) runOnce(ctx context.Context) result {
 			s.mu.Lock()
 			s.proc, s.stdin = nil, nil
 			s.mu.Unlock()
-			if res.reason == ReasonSignIn {
-				if err := auth.Forget(s.o.Home); err != nil {
-					s.logf("cannot drop the old sign-in: %v", err)
-				}
-				return res
-			}
 			res.clean = res.reason == "" && res.code == 0
 			if !res.clean && res.detail == "" {
 				if res.detail = last; last == "" {
@@ -536,8 +500,11 @@ func (s *Supervisor) handle(ev event, res *result) {
 				st.ServerDB, st.ServerDBSince = "disconnected", time.Now().UTC()
 			}
 		})
-	case kindSignedOut:
-		res.reason, res.detail = ReasonSignIn, ev.text
+	case kindRefused:
+		s.mu.Lock()
+		s.checked = false // ask about the account again before the next start
+		s.mu.Unlock()
+		res.reason, res.detail = ReasonRegistration, "EchoVRCE refused the server: "+ev.text
 	case kindNoGuild:
 		s.logf("the host account has the server host role in none of the guilds: the server registers but gets no matches. Ask a guild's admin for the role")
 	}
@@ -700,16 +667,9 @@ func (s *Supervisor) command(text string) {
 		} else {
 			s.logf("nothing to do: the server isn't running or already waits to restart")
 		}
-	case "sign-out":
-		if err := auth.Forget(s.o.Home); err != nil {
-			s.logf("cannot drop the sign-in: %v", err)
-			return
-		}
-		s.logf("signed out; restarting to ask for a new code")
-		s.Restart()
 	case "help":
-		s.logf("commands: status, restart, drain (restart once nobody plays here), sign-out (sign in with another account), help (stop with the panel's stop button or Ctrl+C)")
+		s.logf("commands: status, restart, drain (restart once nobody plays here), help (stop with the panel's stop button or Ctrl+C)")
 	default:
-		s.logf("unknown command %q (try: status, restart, drain, sign-out, help)", cmd)
+		s.logf("unknown command %q (try: status, restart, drain, help)", cmd)
 	}
 }

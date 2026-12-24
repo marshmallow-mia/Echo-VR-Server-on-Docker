@@ -2,6 +2,7 @@ package tui
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"slices"
 	"strconv"
@@ -15,6 +16,7 @@ import (
 	"github.com/marshmallow-mia/Echo-VR-Server-on-Docker/v3/internal/agent"
 	"github.com/marshmallow-mia/Echo-VR-Server-on-Docker/v3/internal/core"
 	"github.com/marshmallow-mia/Echo-VR-Server-on-Docker/v3/internal/hostcfg"
+	"github.com/marshmallow-mia/Echo-VR-Server-on-Docker/v3/pkg/auth"
 	"github.com/marshmallow-mia/Echo-VR-Server-on-Docker/v3/pkg/echors"
 	"github.com/marshmallow-mia/Echo-VR-Server-on-Docker/v3/pkg/instance"
 	ui "github.com/marshmallow-mia/Echo-VR-Server-on-Docker/v3/pkg/tui"
@@ -77,11 +79,10 @@ func (m *model) startWizard() {
 					"Everything can be changed later, here or with the evr-docker command."),
 		),
 		huh.NewGroup(
-			// Broken by hand to fit an 80-column terminal: huh sizes a note before
-			// wrapping it and cuts the rest.
-			huh.NewNote().Description("Each server prints a link the first time it starts. Open it and\n"+
-				"approve the server with your EchoVRCE host account; it keeps the\n"+
-				"sign-in. The dashboard shows the links."),
+			huh.NewInput().Title("Discord ID").Description("Of the account that hosts: Discord, Developer Mode on, Copy User ID.").
+				Value(&an.Account.DiscordID).Validate(auth.ValidDiscordID),
+			huh.NewInput().Title("EchoVRCE password").Description("The password of your EchoVRCE account, not Discord's.").
+				EchoMode(huh.EchoModePassword).Value(&an.Account.Password).Validate(notEmpty("the password")),
 		).Title("EchoVRCE account"),
 		huh.NewGroup(
 			huh.NewInput().Title("How many servers?").Value(&servers).Validate(intRange(0, 64)),
@@ -458,7 +459,8 @@ func (m *model) loadAccount() tea.Cmd {
 		ctx, cancel := context.WithTimeout(m.ctx, 20*time.Second)
 		defer cancel()
 		info := &accountInfo{}
-		info.servers, info.err = app.SignIns(ctx)
+		info.discordID = app.Secrets.Account().DiscordID
+		info.username, info.err = core.CheckAccount(ctx, app.Secrets.Account())
 		return accountMsg(info)
 	}
 }
@@ -474,73 +476,51 @@ func (m *model) updateAccount(msg tea.Msg) (tea.Model, tea.Cmd) {
 		return m, m.loadServers()
 	case "r":
 		return m, m.openAccount()
-	case "o":
-		return m, m.signOutForm()
+	case "p":
+		return m, m.accountForm()
 	}
 	return m, nil
 }
 
-// signOutForm picks a server whose sign-in is forgotten.
-func (m *model) signOutForm() tea.Cmd {
+// accountForm asks for the account and stores it once EchoVRCE takes it.
+func (m *model) accountForm() tea.Cmd {
 	app := m.app
-	var opts []huh.Option[string]
-	if m.account != nil {
-		for _, s := range m.account.servers {
-			if s.SignedIn {
-				opts = append(opts, huh.NewOption(s.Server, s.Server))
-			}
-		}
-	}
-	if len(opts) == 0 {
-		m.setFlash("no server is signed in", false)
-		return nil
-	}
-	name, sure := opts[0].Value, false
+	acc := auth.Account{DiscordID: app.Secrets.Account().DiscordID}
 	f := huh.NewForm(huh.NewGroup(
-		huh.NewSelect[string]().Title("Sign out which server?").Description("It asks for a new approval. Players on it are disconnected.").Options(opts...).Value(&name),
-		huh.NewConfirm().Title("Sign it out?").Value(&sure),
-	).Title("Sign out"))
+		huh.NewInput().Title("Discord ID").Description("Discord: Developer Mode on, then Copy User ID.").Value(&acc.DiscordID).Validate(auth.ValidDiscordID),
+		huh.NewInput().Title("EchoVRCE password").Description("The password of your EchoVRCE account, not Discord's.").
+			EchoMode(huh.EchoModePassword).Value(&acc.Password).Validate(notEmpty("the password")),
+	).Title("EchoVRCE account"))
 	return m.showForm(f, scrAccount, func() tea.Cmd {
-		if !sure {
-			return nil
-		}
-		return m.run("Signing out "+name, func(ctx context.Context, say func(string)) error {
-			if err := app.SignOut(ctx, name); err != nil {
-				return err
-			}
-			say("its new link shows here and on the dashboard in a moment")
-			return nil
+		return m.run("Signing in", func(ctx context.Context, say func(string)) error {
+			_, err := app.SetAccount(ctx, acc, say)
+			return err
 		}, func() tea.Cmd { return m.openAccount() })
 	})
 }
 
+func notEmpty(what string) func(string) error {
+	return func(s string) error {
+		if s == "" {
+			return errors.New("enter " + what)
+		}
+		return nil
+	}
+}
+
 func (m *model) renderAccount() string {
 	var b strings.Builder
-	b.WriteString(m.header() + "  " + ui.Bold.Render("sign-ins") + "\n\n")
+	b.WriteString(m.header() + "  " + ui.Bold.Render("EchoVRCE account") + "\n\n")
 	switch a := m.account; {
 	case a == nil:
-		b.WriteString(m.spin.View() + " reading …\n")
+		b.WriteString(m.spin.View() + " asking EchoVRCE …\n")
 	case a.err != nil:
 		b.WriteString(ui.Error.Render(m.wrap(a.err.Error(), 0)) + "\n")
-	case len(a.servers) == 0:
-		b.WriteString("No servers yet.\n")
 	default:
-		for _, s := range a.servers {
-			fmt.Fprintf(&b, "  %-16s ", s.Server)
-			switch {
-			case s.SignedIn && s.Username != "":
-				b.WriteString(ui.Success.Render("signed in as "+s.Username) + "\n")
-			case s.SignedIn:
-				b.WriteString(ui.Success.Render("signed in") + "\n")
-			case s.URL != "":
-				b.WriteString(ui.Warning.Render("approve it at ") + s.URL + "\n")
-			default:
-				b.WriteString(ui.Subtle.Render("not signed in; start it to get its link") + "\n")
-			}
-		}
+		b.WriteString(ui.Success.Render("signed in as "+a.username) + ui.Subtle.Render("  Discord ID "+a.discordID) + "\n")
 	}
 	b.WriteString("\n" + ui.Subtle.Render(m.wrap("How it works: "+core.SignInNote+".", 0)) + "\n")
-	b.WriteString(m.footer(ui.K("o", "sign a server out"), ui.K("r", "refresh"), ui.K("esc", "back")))
+	b.WriteString(m.footer(ui.K("p", "set the account"), ui.K("r", "check again"), ui.K("esc", "back")))
 	return b.String()
 }
 
@@ -574,5 +554,5 @@ func (m *model) renderDoctor() string {
 // doctorKeys replace the CLI fixes of some checks with what to press here.
 var doctorKeys = map[string]string{
 	"runtime": "press u and install a version",
-	"account": "press c for the links to approve",
+	"account": "press c to set the account",
 }

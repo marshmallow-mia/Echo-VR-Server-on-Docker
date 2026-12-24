@@ -2,65 +2,42 @@ package core
 
 import (
 	"context"
-	"os"
-	"path/filepath"
 
 	"github.com/marshmallow-mia/Echo-VR-Server-on-Docker/v3/pkg/auth"
 )
 
 // SignInNote explains how servers sign in.
-const SignInNote = "each server prints a link the first time it starts; open it and approve the server with your EchoVRCE host account. It keeps the sign-in, and one that ran nEVR takes its old one over"
+const SignInNote = "the servers register with your EchoVRCE host account: its Discord ID and its EchoVRCE password (not Discord's)"
 
-// SignIn is a server's sign-in as the host sees it.
-type SignIn struct {
-	Server    string `json:"server"`
-	SignedIn  bool   `json:"signed_in"`
-	Username  string `json:"username,omitempty"`
-	DiscordID string `json:"discord_id,omitempty"`
-	URL       string `json:"approve_url,omitempty"` // while it waits for its approval
+// SetAccount checks a Discord ID and password with EchoVRCE, stores them only
+// when it takes them, and gives them to the servers. It returns the account's
+// name.
+func (a *App) SetAccount(ctx context.Context, acc auth.Account, say func(string)) (string, error) {
+	name, err := CheckAccount(ctx, acc)
+	if err != nil {
+		return "", err
+	}
+	a.Secrets.SetAccount(acc)
+	if err := a.Secrets.Save(a.Dir); err != nil {
+		return name, err
+	}
+	say("signed in as " + name)
+	_, err = a.Apply(ctx, false, say)
+	return name, err
 }
 
-// SignIns lists the servers' sign-ins.
-func (a *App) SignIns(ctx context.Context) ([]SignIn, error) {
-	servers, err := a.Servers(ctx)
-	if err != nil {
-		return nil, err
-	}
-	var out []SignIn
-	for _, s := range servers {
-		if _, ok := a.Cfg.Instance(s.Instance.Name); !ok {
-			continue
-		}
-		in := SignIn{Server: s.Instance.Name}
-		if acc, err := auth.ReadAccount(a.Cfg.InstanceDir(s.Instance.Name)); err == nil && acc.RefreshToken != "" {
-			in.SignedIn, in.Username, in.DiscordID = true, acc.Username, acc.DiscordID
-		} else if s.Running() && s.Status != nil {
-			in.URL = s.Status.SignInURL
-		}
-		out = append(out, in)
-	}
-	return out, nil
+// ForgetAccount removes the stored account. Running servers keep it until they
+// are recreated.
+func (a *App) ForgetAccount() error {
+	a.Secrets.SetAccount(auth.Account{})
+	return a.Secrets.Save(a.Dir)
 }
 
-// SignOut makes a server forget its sign-in; it asks for a new approval at
-// once when it runs, else at its next start.
-func (a *App) SignOut(ctx context.Context, name string) error {
-	s, err := a.Server(ctx, name)
-	if err != nil {
-		return err
+// CheckAccount asks EchoVRCE whether it takes acc and returns its name.
+func CheckAccount(ctx context.Context, acc auth.Account) (string, error) {
+	if err := acc.Validate(); err != nil {
+		return "", err
 	}
-	dir := a.Cfg.InstanceDir(name)
-	if s.Running() {
-		return a.writeOwned(filepath.Join(dir, "control"), []byte("sign-out\n"))
-	}
-	if err := a.prepareInstanceDir(name); err != nil {
-		return err
-	}
-	if err := auth.Forget(dir); err != nil {
-		return err
-	}
-	if err := os.Chown(filepath.Join(dir, auth.AccountFile), a.Cfg.UID, a.Cfg.UID); err != nil && os.Geteuid() == 0 {
-		return err
-	}
-	return nil
+	s, err := (&auth.Client{}).Login(ctx, acc)
+	return s.Username, err
 }

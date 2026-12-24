@@ -18,7 +18,9 @@ var (
 	ipRe   = regexp.MustCompile(`external_ip="?([0-9a-fA-F.:]+)`)
 	idRe   = regexp.MustCompile(`server_id=(\d+)`)
 	hubRe  = regexp.MustCompile(`^game server registered server=(\d+) endpoint=[^:\s]+:([0-9.]+):(\d+)`)
-	portRe = regexp.MustCompile(`\bport=(\d+)`)
+	// Echo-RS's reason, unquoted, or in quotes when it has spaces.
+	reasonRe = regexp.MustCompile(`\breason="?([^"]+)"?`)
+	portRe   = regexp.MustCompile(`\bport=(\d+)`)
 )
 
 // Clean strips colours from a console line.
@@ -30,7 +32,7 @@ const (
 	kindNone        kind = iota
 	kindRegistered       // the matchmaker took the registration
 	kindUnreachable      // the matchmaker can't be reached; Echo-RS keeps trying
-	kindSignedOut        // EchoVRCE refused the sign-in: a new code is needed
+	kindRefused          // EchoVRCE refused the registration; Echo-RS gives up
 	kindNoGuild          // no guild lets this account host
 )
 
@@ -67,8 +69,11 @@ func parse(raw string) event {
 		}
 	case strings.HasPrefix(e.text, "backend not reachable"):
 		e.kind = kindUnreachable
-	case e.level == "ERROR" && (strings.Contains(e.text, "EchoVRCE refused the sign-in") || strings.Contains(e.text, "has no sign-in")):
-		e.kind = kindSignedOut
+	case e.level == "ERROR" && strings.HasPrefix(e.text, "the backend refused "):
+		e.kind = kindRefused
+		if g := reasonRe.FindStringSubmatch(e.text); g != nil {
+			e.text = g[1]
+		}
 	case strings.Contains(e.text, "will list these game servers in no guild"):
 		e.kind = kindNoGuild
 	}

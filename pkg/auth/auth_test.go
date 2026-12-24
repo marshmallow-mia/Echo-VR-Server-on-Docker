@@ -2,87 +2,72 @@ package auth
 
 import (
 	"context"
-	"encoding/base64"
 	"encoding/json"
+	"errors"
 	"net/http"
 	"net/http/httptest"
-	"os"
-	"path/filepath"
+	"strings"
 	"testing"
-	"time"
 )
 
-func fakeToken(uid string, memberships map[string]int) string {
-	m, _ := json.Marshal(memberships)
-	claims, _ := json.Marshal(map[string]any{"uid": uid, "usn": "operator", "exp": time.Now().Add(time.Hour).Unix(), "vrs": map[string]any{"memberships": string(m)}})
-	return "e30." + base64.RawURLEncoding.EncodeToString(claims) + ".sig"
-}
-
-func fakeNakama(t *testing.T) *httptest.Server {
-	t.Helper()
-	polls := 0
-	tok := fakeToken("u-1", map[string]int{"g-host": 27, "g-member": 1, "g-suspended": 8 | 32})
-	mux := http.NewServeMux()
-	mux.HandleFunc("/v2/rpc/device/auth/request", func(w http.ResponseWriter, r *http.Request) {
-		w.Write([]byte(`{"code":"AJ52","expires_in":300}`))
-	})
-	mux.HandleFunc("/v2/rpc/device/auth/poll", func(w http.ResponseWriter, r *http.Request) {
-		if polls++; polls < 2 {
-			w.Write([]byte(`{"status":"pending"}`))
-			return
+func TestLogin(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/v2/rpc/account/authenticate/password" || strings.Contains(r.URL.String(), "key") {
+			t.Errorf("asked %s", r.URL)
 		}
-		json.NewEncoder(w).Encode(map[string]any{"status": "verified", "access_token": tok, "refresh_token": "r-2", "refresh_token_expires_in": 2592000})
-	})
-	mux.HandleFunc("/v2/account", func(w http.ResponseWriter, r *http.Request) {
-		if r.Header.Get("Authorization") != "Bearer "+tok {
+		var in map[string]string
+		_ = json.NewDecoder(r.Body).Decode(&in)
+		switch in["password"] {
+		case "right":
+			w.Write([]byte(`{"token":"e30.eyJ1c24iOiJob3N0In0.x","refresh_token":"r"}`))
+		case "down":
+			w.WriteHeader(http.StatusBadGateway)
+		case "moved":
+			w.WriteHeader(http.StatusNotFound)
+		default:
 			w.WriteHeader(http.StatusUnauthorized)
-			return
+			w.Write([]byte(`{"code":16,"message":"authentication failed"}`))
 		}
-		w.Write([]byte(`{"custom_id":"467052168843624470","user":{"username":"operator"}}`))
-	})
-	srv := httptest.NewServer(mux)
-	t.Cleanup(srv.Close)
-	return srv
-}
-
-func TestDeviceLink(t *testing.T) {
-	c := &Client{HTTPURI: fakeNakama(t).URL, HTTPKey: "key"}
-	code, err := c.RequestDevice(context.Background())
-	if err != nil || code.URL() != "https://echovrce.com/device?code=AJ52" {
-		t.Fatalf("%+v %v", code, err)
+	}))
+	defer srv.Close()
+	c := Client{HTTPURI: srv.URL}
+	login := func(pw string) (Session, error) {
+		return c.Login(context.Background(), Account{"100000000000000001", pw})
 	}
-	linked, err := c.WaitDevice(context.Background(), code, 10*time.Millisecond)
-	if err != nil {
-		t.Fatal(err)
+	if s, err := login("right"); err != nil || s.Username != "host" {
+		t.Errorf("%+v %v", s, err)
 	}
-	if id, err := c.DiscordID(context.Background(), linked.Session); err != nil || id != "467052168843624470" {
-		t.Errorf("Discord ID %q %v", id, err)
+	if _, err := login("wrong"); !errors.Is(err, ErrBadCredentials) {
+		t.Errorf("wrong password: %v", err)
 	}
-	home := t.TempDir()
-	if err := WriteAccount(home, Account{RefreshToken: linked.Session.RefreshToken, Username: linked.Session.Username}); err != nil {
-		t.Fatal(err)
-	}
-	fi, _ := os.Stat(filepath.Join(home, AccountFile))
-	if a, err := ReadAccount(home); err != nil || a.RefreshToken != "r-2" || a.Username != "operator" || fi.Mode().Perm() != 0o600 {
-		t.Errorf("account %+v %v mode %v", a, err, fi.Mode())
-	}
-	if err := Forget(home); err != nil || SignedIn(home) {
-		t.Errorf("still signed in after Forget (%v)", err)
+	// A backend that is down or moved says nothing about the account.
+	for _, pw := range []string{"down", "moved"} {
+		if _, err := login(pw); err == nil || errors.Is(err, ErrBadCredentials) || strings.Contains(err.Error(), pw+`"`) {
+			t.Errorf("%s: %v", pw, err)
+		}
 	}
 }
 
-// The sign-in a nEVR server kept is found in both places it used.
-func TestFromNevr(t *testing.T) {
-	for _, p := range nevrCredentials {
-		home := t.TempDir()
-		if _, ok := FromNevr(home); ok {
-			t.Error("a sign-in in an empty directory")
+func TestUpstream(t *testing.T) {
+	a := Account{"100000000000000001", "p&a ss=1"}
+	for base, want := range map[string]string{
+		"":                                "ws://g.echovrce.com:80/serverdb?discordid=100000000000000001&password=p%26a+ss%3D1",
+		"ws://h/serverdb?api_key=k":       "ws://h/serverdb?api_key=k&discordid=100000000000000001&password=p%26a+ss%3D1",
+		"ws://h/s?discordid=2&password=x": "ws://h/s?discordid=2&password=x",
+	} {
+		if got := a.Upstream(base); got != want {
+			t.Errorf("%q: %s", base, got)
 		}
-		file := filepath.Join(home, p)
-		os.MkdirAll(filepath.Dir(file), 0o755)
-		os.WriteFile(file, []byte(`{"access_token":"a","refresh_token":"r-9","username":"operator","user_id":"u-1"}`), 0o600)
-		if a, ok := FromNevr(home); !ok || a.RefreshToken != "r-9" || a.Username != "operator" {
-			t.Errorf("%s: %+v %v", p, a, ok)
+	}
+}
+
+func TestValidate(t *testing.T) {
+	if err := (Account{"100000000000000001", "x"}).Validate(); err != nil {
+		t.Error(err)
+	}
+	for _, a := range []Account{{}, {"100000000000000001", ""}, {"", "x"}, {"marshmallow", "x"}, {"123", "x"}} {
+		if a.Validate() == nil {
+			t.Errorf("%+v accepted", a)
 		}
 	}
 }

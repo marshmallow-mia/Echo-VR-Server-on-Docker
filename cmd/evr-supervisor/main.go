@@ -25,11 +25,13 @@ var version = "dev"
 
 const usage = `evr-supervisor runs one Echo VR game server (Echo-RS).
 
-The first start prints a link to approve the server with the host's EchoVRCE
-account. The sign-in is kept in EVR_HOME; a server that ran nEVR keeps its own.
+It registers with EchoVRCE with the host account's Discord ID and EchoVRCE
+password.
 
 Environment:
   EVR_PORT / SERVER_PORT   UDP game port, published 1:1 (required)
+  EVR_DISCORD_ID           the host account's Discord ID (required for EchoVRCE)
+  EVR_PASSWORD             its EchoVRCE password, not Discord's (required for EchoVRCE)
   EVR_INSTANCE             instance name (default: hostname)
   EVR_HOME / HOME          writable instance directory
   EVR_REGIONS, EVR_GUILDS  comma-separated lists (optional)
@@ -39,7 +41,7 @@ Environment:
                            the image's own release is used when it has none)
   EVR_ALLOCATE_ONLY        1 keeps the server out of public matchmaking
   EVR_BACKEND              "echovrce" (default), or "builtin" for a LAN without EchoVRCE
-  EVR_SERVERDB_URI, EVR_HTTP_URI, EVR_HTTP_KEY   other addresses than EchoVRCE's
+  EVR_SERVERDB_URI, EVR_HTTP_URI   other addresses than EchoVRCE's
   EVR_EXTRA_ARGS           more Echo-RS options, separated by spaces
   EVR_REGISTER_TIMEOUT     seconds until an unregistered server is restarted (180)
   EVR_LOG                  "default" hides Echo-RS's debug lines, "all" shows everything
@@ -104,7 +106,8 @@ func options() (supervisor.Options, error) {
 		Guilds:       list("EVR_GUILDS", "NEVR_GUILDS"),
 		AllocateOnly: env("", "EVR_ALLOCATE_ONLY") == "1",
 		ExtraArgs:    strings.Fields(env("", "EVR_EXTRA_ARGS")),
-		Auth:         &auth.Client{HTTPURI: env(auth.DefaultHTTPURI, "EVR_HTTP_URI", "NEVR_HTTP_URI"), HTTPKey: env("", "EVR_HTTP_KEY", "NEVR_HTTP_KEY")},
+		Account:      auth.Account{DiscordID: env("", "EVR_DISCORD_ID", "NEVR_DISCORD_ID"), Password: env("", "EVR_PASSWORD", "NEVR_PASSWORD")},
+		Auth:         &auth.Client{HTTPURI: env(auth.DefaultHTTPURI, "EVR_HTTP_URI", "NEVR_HTTP_URI")},
 		Commands:     os.Stdin,
 		ControlFile:  filepath.Join(home, "control"),
 	}

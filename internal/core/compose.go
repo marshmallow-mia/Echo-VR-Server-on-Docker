@@ -2,14 +2,22 @@ package core
 
 import (
 	"fmt"
+	"path/filepath"
 	"strings"
 
 	"gopkg.in/yaml.v3"
+
+	"github.com/marshmallow-mia/Echo-VR-Server-on-Docker/v3/internal/hostcfg"
 )
 
 // Compose renders a docker-compose file equivalent to what evr-docker runs,
 // for people who prefer to manage the containers themselves.
 func (a *App) Compose() ([]byte, error) {
+	// raw: a password may hold $, # or quotes.
+	type envFile struct {
+		Path   string `yaml:"path"`
+		Format string `yaml:"format"`
+	}
 	type service struct {
 		Image           string            `yaml:"image"`
 		ContainerName   string            `yaml:"container_name"`
@@ -21,6 +29,7 @@ func (a *App) Compose() ([]byte, error) {
 		CapDrop         []string          `yaml:"cap_drop"`
 		SecurityOpt     []string          `yaml:"security_opt"`
 		StdinOpen       bool              `yaml:"stdin_open"`
+		EnvFile         []envFile         `yaml:"env_file"`
 		Environment     map[string]string `yaml:"environment"`
 		Volumes         []string          `yaml:"volumes"`
 		Ports           []string          `yaml:"ports"`
@@ -37,6 +46,9 @@ func (a *App) Compose() ([]byte, error) {
 		env := map[string]string{}
 		for _, kv := range spec.Env {
 			k, v, _ := strings.Cut(kv, "=")
+			if k == hostcfg.SecretDiscordID || k == hostcfg.SecretPassword {
+				continue // they come from secrets.env
+			}
 			env[k] = v
 		}
 		var ports []string
@@ -51,7 +63,7 @@ func (a *App) Compose() ([]byte, error) {
 			Image: spec.Image, ContainerName: spec.Name, User: spec.User, Restart: "unless-stopped",
 			StopGracePeriod: fmt.Sprintf("%ds", spec.StopTimeout), ReadOnly: true, Tmpfs: []string{"/tmp:rw,exec,size=256m"},
 			CapDrop: []string{"ALL"}, SecurityOpt: []string{"no-new-privileges"}, StdinOpen: true,
-			Environment: env, Volumes: spec.Binds, Ports: ports,
+			EnvFile: []envFile{{Path: filepath.Join(a.Dir, "secrets.env"), Format: "raw"}}, Environment: env, Volumes: spec.Binds, Ports: ports,
 			Labels: map[string]string{LabelInstance: in.Name},
 		}
 		res := a.Cfg.EffectiveResources(in)

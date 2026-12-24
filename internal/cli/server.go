@@ -179,7 +179,7 @@ func serverCmd(g *globals) *cobra.Command {
 			return err
 		},
 	}
-	rm.Flags().BoolVar(&purge, "purge", false, "also delete the server's data (sign-in, matches)")
+	rm.Flags().BoolVar(&purge, "purge", false, "also delete the server's data (status, matches)")
 	cmd.AddCommand(rm)
 
 	var force bool

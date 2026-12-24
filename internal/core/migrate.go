@@ -146,8 +146,7 @@ func DetectLegacy(ctx context.Context, gameDir string) (Legacy, error) {
 }
 
 // Migrate replaces a v1 installation with new evr-docker servers, one per
-// old container on the same port. Each new server signs in by its own link. Old containers
-// are stopped and removed and the old update cron job is commented out.
+// old container on the same port. Old containers are stopped and removed and the old update cron job is commented out.
 // Once the new servers run, opts decides what happens to the old logs,
 // scripts, image and game folder.
 func Migrate(ctx context.Context, dir string, l Legacy, image, dataDir, project string, opts MigrateOptions, say func(string, string)) (*App, error) {

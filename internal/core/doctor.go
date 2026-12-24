@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"github.com/marshmallow-mia/Echo-VR-Server-on-Docker/v3/internal/hostcfg"
+	"github.com/marshmallow-mia/Echo-VR-Server-on-Docker/v3/pkg/auth"
 	"github.com/marshmallow-mia/Echo-VR-Server-on-Docker/v3/pkg/echors"
 )
 
@@ -129,25 +130,17 @@ func parentDir(p string) string {
 	return p[:i]
 }
 
-// accountCheck says which servers still wait for their sign-in.
+// accountCheck says whether EchoVRCE takes the servers' account.
 func (a *App) accountCheck(ctx context.Context) Check {
-	list, err := a.SignIns(ctx)
-	if err != nil {
-		return check("account", Warn, "cannot read the servers' sign-ins: "+err.Error(), "")
-	}
-	var open []string
-	for _, s := range list {
-		if !s.SignedIn {
-			open = append(open, s.Server)
-		}
-	}
+	const fix = "evr-docker account set, or c in the dashboard"
+	name, err := CheckAccount(ctx, a.Secrets.Account())
 	switch {
-	case len(list) == 0:
-		return check("account", OK, SignInNote, "")
-	case len(open) > 0:
-		return check("account", Warn, "not signed in: "+strings.Join(open, ", "), "evr-docker account status shows each server's link to approve")
+	case errors.Is(err, auth.ErrNoAccount), errors.Is(err, auth.ErrBadCredentials):
+		return check("account", Fail, err.Error(), fix)
+	case err != nil:
+		return check("account", Warn, err.Error(), "")
 	}
-	return check("account", OK, fmt.Sprintf("%d server(s) signed in", len(list)), "")
+	return check("account", OK, "signed in as "+name, "")
 }
 
 // portChecks makes sure ports of instances that are not running are free.

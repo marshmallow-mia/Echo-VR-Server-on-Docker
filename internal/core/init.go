@@ -9,6 +9,7 @@ import (
 	"gopkg.in/yaml.v3"
 
 	"github.com/marshmallow-mia/Echo-VR-Server-on-Docker/v3/internal/hostcfg"
+	"github.com/marshmallow-mia/Echo-VR-Server-on-Docker/v3/pkg/auth"
 	"github.com/marshmallow-mia/Echo-VR-Server-on-Docker/v3/pkg/echors"
 	"github.com/marshmallow-mia/Echo-VR-Server-on-Docker/v3/pkg/instance"
 )
@@ -25,8 +26,12 @@ type Answers struct {
 	FirstPort int      `yaml:"first_port,omitempty"`
 	Regions   []string `yaml:"regions,omitempty"`
 	Guilds    []string `yaml:"guilds,omitempty"`
-	// HTTPKey is the backend key; empty uses the public one.
-	HTTPKey string `yaml:"http_key,omitempty"`
+	// Account is the EchoVRCE account the servers register with; empty keeps
+	// the stored one.
+	Account struct {
+		DiscordID string `yaml:"discord_id,omitempty"`
+		Password  string `yaml:"password,omitempty"`
+	} `yaml:"account,omitempty"`
 	Runtime struct {
 		Channel string `yaml:"channel,omitempty"` // stable (default), beta or pinned
 		Pinned  string `yaml:"pinned,omitempty"`
@@ -54,6 +59,11 @@ func (an *Answers) Validate() error {
 	var errs []error
 	if an.Servers < 0 || an.Servers > 64 {
 		errs = append(errs, errors.New("servers must be between 0 and 64"))
+	}
+	if acc := (auth.Account{DiscordID: an.Account.DiscordID, Password: an.Account.Password}); acc != (auth.Account{}) {
+		if err := acc.Validate(); err != nil {
+			errs = append(errs, err)
+		}
 	}
 	if err := (instance.Settings{Regions: an.Regions, Guilds: an.Guilds}).Validate(); err != nil {
 		errs = append(errs, err)
@@ -108,8 +118,8 @@ func Init(ctx context.Context, dir string, an Answers, progress func(step, detai
 	if err != nil {
 		return nil, err
 	}
-	if an.HTTPKey != "" {
-		sec[hostcfg.SecretHTTPKey] = an.HTTPKey
+	if acc := (auth.Account{DiscordID: an.Account.DiscordID, Password: an.Account.Password}); acc.Complete() {
+		sec.SetAccount(acc)
 	}
 	a := &App{Dir: dir, Cfg: cfg, Secrets: sec}
 	if err := os.MkdirAll(cfg.DataDir, 0o755); err != nil {
@@ -155,7 +165,9 @@ func Init(ctx context.Context, dir string, an Answers, progress func(step, detai
 			return a, err
 		}
 	}
-	say("Account", SignInNote)
+	if !a.Secrets.Account().Complete() {
+		say("Account", "none yet; "+SignInNote+". Set it with: evr-docker account set")
+	}
 	say("Done", fmt.Sprintf("%d server(s) configured", len(a.Cfg.Instances)))
 	return a, nil
 }
