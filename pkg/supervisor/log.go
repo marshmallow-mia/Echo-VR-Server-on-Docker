@@ -33,6 +33,7 @@ const (
 	kindRegistered       // the matchmaker took the registration
 	kindUnreachable      // the matchmaker can't be reached; Echo-RS keeps trying
 	kindRefused          // EchoVRCE refused the registration; Echo-RS gives up
+	kindSignedOut        // EchoVRCE refused the server's own sign-in: a new code is needed
 	kindNoGuild          // no guild lets this account host
 )
 
@@ -69,6 +70,8 @@ func parse(raw string) event {
 		}
 	case strings.HasPrefix(e.text, "backend not reachable"):
 		e.kind = kindUnreachable
+	case (e.level == "ERROR" || e.level == "") && (strings.Contains(e.text, "EchoVRCE refused the sign-in") || strings.Contains(e.text, "the account file has no sign-in")):
+		e.kind = kindSignedOut
 	case e.level == "ERROR" && strings.HasPrefix(e.text, "the backend refused "):
 		e.kind = kindRefused
 		if g := reasonRe.FindStringSubmatch(e.text); g != nil {

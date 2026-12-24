@@ -245,7 +245,7 @@ func legacySummary(l core.Legacy) string {
 	if l.GameDir != "" {
 		fmt.Fprintf(&b, "Old game files: %s (Echo-RS does not need them)\n", l.GameDir)
 	}
-	b.WriteString("Sign-in: with your EchoVRCE account; press c in the dashboard to set it\n")
+	b.WriteString("Sign-in: each new server shows its own link to approve\n")
 	if l.CronFile != "" {
 		fmt.Fprintf(&b, "The old update cron job in %s is turned off.\n", l.CronFile)
 	}

@@ -1,12 +1,11 @@
-// Package auth signs game servers in to EchoVRCE with the host account's
-// Discord ID and EchoVRCE password: it checks them, and builds the address
-// Echo-RS registers with.
+// Package auth signs game servers in to EchoVRCE: each with a code the host
+// approves on echovrce.com (Linked), or all with the host account's Discord ID
+// and EchoVRCE password (Account).
 package auth
 
 import (
 	"bytes"
 	"context"
-	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -29,11 +28,11 @@ const (
 var (
 	// ErrBadCredentials means EchoVRCE refused the Discord ID and password.
 	ErrBadCredentials = errors.New("EchoVRCE did not accept the Discord ID and password (the password is the EchoVRCE account's, not Discord's)")
-	// ErrNoAccount means there is no Discord ID and password to sign in with.
-	ErrNoAccount = errors.New("no EchoVRCE account: the servers need the host account's Discord ID and EchoVRCE password")
+	// ErrNoAccount means the Discord ID or the password is missing.
+	ErrNoAccount = errors.New("the EchoVRCE password needs its account's Discord ID too, and the other way round")
 )
 
-// Account is the EchoVRCE account servers register with.
+// Account is an EchoVRCE account servers register with by password.
 type Account struct {
 	DiscordID string
 	Password  string
@@ -81,6 +80,25 @@ type Client struct {
 	HTTP    *http.Client
 }
 
+func (c *Client) base() string {
+	base := strings.TrimRight(c.HTTPURI, "/")
+	if base == "" || base == oldHTTPURI {
+		return DefaultHTTPURI
+	}
+	return base
+}
+
+func (c *Client) client() *http.Client {
+	if c.HTTP != nil {
+		return c.HTTP
+	}
+	return &http.Client{Timeout: 20 * time.Second}
+}
+
+// Custom reports whether the client asks another backend than EchoVRCE's, and
+// that one's address.
+func (c *Client) Custom() (string, bool) { return c.base(), c.base() != DefaultHTTPURI }
+
 // Session is a signed-in operator.
 type Session struct {
 	Username string
@@ -89,24 +107,16 @@ type Session struct {
 // Login checks a Discord ID and password; ErrBadCredentials when EchoVRCE
 // refuses them. Another error says nothing about the account.
 func (c *Client) Login(ctx context.Context, a Account) (Session, error) {
-	base := strings.TrimRight(c.HTTPURI, "/")
-	if base == "" || base == oldHTTPURI {
-		base = DefaultHTTPURI
-	}
 	b, err := json.Marshal(map[string]string{"discord_id": a.DiscordID, "password": a.Password})
 	if err != nil {
 		return Session{}, err
 	}
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, base+"/v2/rpc/account/authenticate/password?unwrap", bytes.NewReader(b))
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, c.base()+"/v2/rpc/account/authenticate/password?unwrap", bytes.NewReader(b))
 	if err != nil {
 		return Session{}, err
 	}
 	req.Header.Set("Content-Type", "application/json")
-	hc := c.HTTP
-	if hc == nil {
-		hc = &http.Client{Timeout: 20 * time.Second}
-	}
-	resp, err := hc.Do(req)
+	resp, err := c.client().Do(req)
 	if err != nil {
 		return Session{}, fmt.Errorf("EchoVRCE can't be reached: %w", err)
 	}
@@ -130,22 +140,5 @@ func (c *Client) Login(ctx context.Context, a Account) (Session, error) {
 	if res.Token == "" {
 		return Session{}, errors.New("EchoVRCE could not check the account: its answer has no session")
 	}
-	return Session{Username: username(res.Token)}, nil
-}
-
-// username reads the account's name from a session token; "" when it has none.
-func username(token string) string {
-	parts := strings.Split(token, ".")
-	if len(parts) != 3 {
-		return ""
-	}
-	payload, err := base64.RawURLEncoding.DecodeString(strings.TrimRight(parts[1], "="))
-	if err != nil {
-		return ""
-	}
-	var claims struct {
-		USN string `json:"usn"`
-	}
-	_ = json.Unmarshal(payload, &claims)
-	return claims.USN
+	return Session{Username: readClaims(res.Token).USN}, nil
 }

@@ -166,7 +166,7 @@ func Init(ctx context.Context, dir string, an Answers, progress func(step, detai
 		}
 	}
 	if !a.Secrets.Account().Complete() {
-		say("Account", "none yet; "+SignInNote+". Set it with: evr-docker account set")
+		say("Account", SignInNote+". See the links with: evr-docker account status")
 	}
 	say("Done", fmt.Sprintf("%d server(s) configured", len(a.Cfg.Instances)))
 	return a, nil

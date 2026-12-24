@@ -20,7 +20,7 @@ type Sample struct {
 // Source returns the current samples; it is called on every scrape.
 type Source func() []Sample
 
-var states = []status.State{status.StateStarting, status.StateRegistered, status.StateInSession, status.StateStopping, status.StateBackoff, status.StateFailed, status.StateStopped}
+var states = []status.State{status.StateStarting, status.StateAwaitingApproval, status.StateRegistered, status.StateInSession, status.StateStopping, status.StateBackoff, status.StateFailed, status.StateStopped}
 
 var (
 	descUp       = prometheus.NewDesc("evr_server_up", "1 if the server's container is running.", []string{"instance"}, nil)

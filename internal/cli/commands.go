@@ -26,10 +26,13 @@ func initCmd(g *globals) *cobra.Command {
 		Long: `Sets up everything in one go. Without flags in a terminal, the TUI wizard opens.
 For unattended installs pass --answers FILE (values may be ${ENV} references) or flags.
 
-The servers register with your EchoVRCE host account: pass its Discord ID and,
-on stdin, its EchoVRCE password (not Discord's), or run evr-docker account set.
+Each server shows a link the first time it starts: open it and approve the
+server with your EchoVRCE host account (evr-docker account status lists them).
+To register without links, pass the account's Discord ID and, on stdin, its
+EchoVRCE password (not Discord's).
 
 Example:
+  evr-docker init --servers 2 --start
   echo "$PASSWORD" | evr-docker init --discord-id 1234 --password-stdin --servers 2 --start
   evr-docker init --servers 4 --regions eu-west --guilds 1234`,
 		RunE: func(cmd *cobra.Command, _ []string) error {
@@ -328,15 +331,29 @@ func runtimeCmd(g *globals) *cobra.Command {
 }
 
 func accountCmd(g *globals) *cobra.Command {
-	cmd := &cobra.Command{Use: "account", Short: "The EchoVRCE host account the servers register with"}
+	cmd := &cobra.Command{Use: "account", Short: "How the servers sign in to EchoVRCE",
+		Long: "Each server signs in on its own: it shows a link the first time it starts and stays\nsigned in once you approved it with your EchoVRCE host account. With a stored Discord\nID and EchoVRCE password (account set) all servers use that account instead."}
 	cmd.AddCommand(&cobra.Command{
-		Use: "status", Aliases: []string{"ls"}, Short: "Show the account and whether EchoVRCE takes it",
+		Use: "status", Aliases: []string{"ls"}, Short: "Show which servers are signed in, and the links to approve",
 		RunE: func(cmd *cobra.Command, _ []string) error {
 			a, err := g.app()
 			if err != nil {
 				return err
 			}
 			acc := a.Secrets.Account()
+			if acc.Password == "" {
+				list, err := a.SignIns(cmd.Context())
+				if err != nil {
+					return err
+				}
+				return g.print(list, func(w io.Writer) {
+					var rows [][]string
+					for _, s := range list {
+						rows = append(rows, []string{s.Server, s.Text()})
+					}
+					g.table("SERVER\tSIGN-IN", rows)
+				})
+			}
 			res := struct {
 				DiscordID string `json:"discord_id,omitempty"`
 				Username  string `json:"username,omitempty"`
@@ -360,7 +377,7 @@ func accountCmd(g *globals) *cobra.Command {
 	})
 	var discordID string
 	set := &cobra.Command{
-		Use: "set", Short: "Set the Discord ID and EchoVRCE password", Args: cobra.NoArgs,
+		Use: "set", Short: "Sign all servers in with a Discord ID and EchoVRCE password", Args: cobra.NoArgs,
 		Long:    "Checks the account with EchoVRCE, stores it (readable by root only) and gives it\nto the servers, each one after its current match. The password is asked for, or\nread from stdin when something is piped in.",
 		Example: `  echo "$PASSWORD" | evr-docker account set --discord-id 1234`,
 		RunE: func(cmd *cobra.Command, _ []string) error {
@@ -391,13 +408,32 @@ func accountCmd(g *globals) *cobra.Command {
 			if err != nil {
 				return err
 			}
-			if !g.confirm("Remove the stored EchoVRCE account? Servers can't register without one.") {
+			if !g.confirm("Remove the stored EchoVRCE account? Each server then asks for a link to be approved.") {
 				return errors.New("cancelled (use --yes)")
 			}
 			if err := a.ForgetAccount(); err != nil {
 				return err
 			}
 			g.say("removed; running servers keep it until `evr-docker server apply`")
+			return nil
+		},
+	})
+	cmd.AddCommand(&cobra.Command{
+		Use: "sign-out NAME...", Short: "Forget a server's own sign-in, so it asks for a new approval", Args: cobra.MinimumNArgs(1),
+		RunE: func(cmd *cobra.Command, args []string) error {
+			a, err := g.app()
+			if err != nil {
+				return err
+			}
+			if !g.confirm("Sign out " + strings.Join(args, ", ") + "? Players on them are disconnected.") {
+				return errors.New("cancelled (use --yes)")
+			}
+			for _, n := range args {
+				if err := a.SignOut(cmd.Context(), n); err != nil {
+					return fmt.Errorf("%s: %w", n, err)
+				}
+				g.say("%s: signed out; `evr-docker account status` shows its new link", n)
+			}
 			return nil
 		},
 	})

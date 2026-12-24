@@ -60,13 +60,17 @@ type Options struct {
 	AllocateOnly bool // stay out of public matchmaking
 	ExtraArgs    []string
 
-	Account auth.Account // the EchoVRCE account the server registers with
-	Auth    *auth.Client // checks it; default the public backend
+	// Account is the EchoVRCE account the server registers with by password.
+	// Without a password the server asks for a code to approve and keeps its
+	// own sign-in in Home.
+	Account auth.Account
+	Auth    *auth.Client // default the public backend
 
 	RegisterTimeout time.Duration // start → registered; default 180s
 	StopTimeout     time.Duration // Ctrl+C → hard kill; default 25s
 	Heartbeat       time.Duration // status rewrite interval; default 15s
 	Poll            time.Duration // how often the status file and the store are read; default 2s
+	SignInPoll      time.Duration // how often an unapproved code is asked about; default 3s
 
 	// Console receives the supervisor's own lines and the server lines Filter keeps.
 	Console io.Writer
@@ -88,6 +92,7 @@ func (o *Options) defaults() {
 	set(&o.StopTimeout, 25*time.Second)
 	set(&o.Heartbeat, 15*time.Second)
 	set(&o.Poll, 2*time.Second)
+	set(&o.SignInPoll, 3*time.Second)
 	if o.Runtime == "" {
 		o.Runtime = echors.CurrentLink
 	}
@@ -192,7 +197,11 @@ func (s *Supervisor) Run(ctx context.Context) error {
 				break
 			}
 			s.logf("%v; trying again in %s", err, backoff)
-			s.fail(status.StateFailed, ReasonSignIn, err.Error(), backoff)
+			state := status.StateFailed
+			if s.byCode() {
+				state = status.StateBackoff // nothing the host has to set
+			}
+			s.fail(state, ReasonSignIn, err.Error(), backoff)
 			s.wait(ctx, backoff)
 			backoff = min(backoff*2, 5*time.Minute)
 			continue
@@ -218,6 +227,8 @@ func (s *Supervisor) Run(ctx context.Context) error {
 		switch {
 		case res.clean:
 			s.logf("the server ended (code %d); starting it again", res.code)
+		case res.reason == ReasonSignIn:
+			s.logf("EchoVRCE no longer takes this server's sign-in; it needs a new code")
 		default:
 			w := backoff
 			backoff = min(backoff*2, 5*time.Minute)
@@ -232,7 +243,7 @@ func (s *Supervisor) Run(ctx context.Context) error {
 		s.update(func(st *status.Status) { st.Restarts++ })
 	}
 	s.update(func(st *status.Status) {
-		st.State, st.PID, st.NextStart = status.StateStopped, 0, time.Time{}
+		st.State, st.PID, st.NextStart, st.SignInURL, st.SignInExpires = status.StateStopped, 0, time.Time{}, "", time.Time{}
 	})
 	s.logf("stopped")
 	return nil
@@ -241,6 +252,7 @@ func (s *Supervisor) Run(ctx context.Context) error {
 func (s *Supervisor) fail(state status.State, reason, detail string, wait time.Duration) {
 	s.update(func(st *status.Status) {
 		st.State, st.Reason, st.LastError, st.NextStart = state, reason, detail, time.Now().Add(wait).UTC()
+		st.SignInURL, st.SignInExpires = "", time.Time{}
 	})
 }
 
@@ -252,16 +264,25 @@ func (s *Supervisor) wait(ctx context.Context, d time.Duration) {
 	}
 }
 
+// byCode reports whether the server has a sign-in of its own instead of the
+// host's password.
+func (s *Supervisor) byCode() bool {
+	return s.o.Backend == BackendEchoVRCE && s.o.Account.Password == ""
+}
+
 // signIn checks the account before Echo-RS starts with it, which doesn't say
 // when EchoVRCE refuses one. When EchoVRCE can't be asked the server starts all
 // the same: Echo-RS keeps trying.
 func (s *Supervisor) signIn(ctx context.Context) error {
+	if s.byCode() {
+		return s.link(ctx)
+	}
 	if s.o.Backend != BackendEchoVRCE || s.checked {
 		return nil
 	}
 	if err := s.o.Account.Validate(); err != nil {
 		if errors.Is(err, auth.ErrNoAccount) {
-			return fmt.Errorf("%w. Set EVR_DISCORD_ID and EVR_PASSWORD", err)
+			return fmt.Errorf("%w. Set EVR_DISCORD_ID and EVR_PASSWORD, or neither to sign in with a code", err)
 		}
 		return err
 	}
@@ -278,6 +299,54 @@ func (s *Supervisor) signIn(ctx context.Context) error {
 	s.checked = true
 	s.logf("signed in as %s", in.Username)
 	s.update(func(st *status.Status) { st.Account = in.Username })
+	return nil
+}
+
+// link makes sure the server has a sign-in of its own: the one it has, one nEVR
+// left behind, or a new one from a code the host approves. It waits for the
+// approval as long as it takes, with a new code whenever one runs out.
+func (s *Supervisor) link(ctx context.Context) error {
+	if l, err := auth.ReadLinked(s.o.Home); err == nil && l.RefreshToken != "" {
+		s.update(func(st *status.Status) { st.Account = l.Username })
+		return nil
+	} else if errors.Is(err, os.ErrNotExist) {
+		if l, ok := auth.FromNevr(s.o.Home); ok {
+			s.logf("trying the sign-in this server had with nEVR")
+			return s.keep(l)
+		}
+	}
+	for {
+		code, err := s.o.Auth.RequestCode(ctx)
+		if err != nil {
+			return fmt.Errorf("asking EchoVRCE for a sign-in code: %w", err)
+		}
+		expires := code.Expires.UTC()
+		s.update(func(st *status.Status) {
+			st.State, st.SignInURL, st.SignInExpires, st.Reason, st.LastError, st.NextStart = status.StateAwaitingApproval, code.URL(), expires, "", "", time.Time{}
+		})
+		s.logf("approve this server: open %s and sign in with the host account by %s UTC (a new code follows if this one runs out)", code.URL(), expires.Format("15:04"))
+		l, err := s.o.Auth.WaitApproved(ctx, code, s.o.SignInPoll)
+		if errors.Is(err, auth.ErrCodeExpired) {
+			continue
+		}
+		if err != nil {
+			return fmt.Errorf("waiting for the sign-in code's approval: %w", err)
+		}
+		s.logf("signed in as %s", l.Username)
+		return s.keep(l)
+	}
+}
+
+func (s *Supervisor) keep(l auth.Linked) error {
+	if base, custom := s.o.Auth.Custom(); custom {
+		l.API, l.HTTPKey = base+"/v2", "none" // Echo-RS takes the address only with a key
+	}
+	if err := auth.WriteLinked(s.o.Home, l); err != nil {
+		return fmt.Errorf("keeping the sign-in: %w", err)
+	}
+	s.update(func(st *status.Status) {
+		st.State, st.Account, st.SignInURL, st.SignInExpires = status.StateStarting, l.Username, "", time.Time{}
+	})
 	return nil
 }
 
@@ -311,8 +380,12 @@ func (s *Supervisor) args() []string {
 		// Its own matchmaking needs a lobby beside the match: the next port too.
 		a = append(a, "--backend", "builtin", "--min-idle", "2", "--max-instances", "2")
 	} else {
-		// One game server on the one port this instance has.
-		a = append(a, "--backend", "nakama", "--min-idle", "1", "--max-instances", "1")
+		// One game server on the one port this instance has. "echorelay" is the
+		// mode for EchoVRCE's server route: "nakama" never sends the sign-in.
+		a = append(a, "--backend", "echorelay", "--min-idle", "1", "--max-instances", "1")
+		if s.byCode() {
+			a = append(a, "--account-file", home(auth.LinkedFile))
+		}
 		if len(s.o.Regions) > 0 {
 			a = append(a, "--region", strings.Join(s.o.Regions, ","))
 		}
@@ -343,7 +416,11 @@ func (s *Supervisor) runOnce(ctx context.Context) result {
 	cmd := exec.Command(bin, s.args()...)
 	cmd.Dir = s.o.Home
 	cmd.Env = append(os.Environ(), "NO_COLOR=1")
-	if s.o.Backend == BackendEchoVRCE {
+	if s.byCode() {
+		if s.o.Upstream != "" {
+			cmd.Env = append(cmd.Env, "ERS_UPSTREAM="+s.o.Upstream)
+		}
+	} else if s.o.Backend == BackendEchoVRCE {
 		// Not an argument: it holds the password.
 		cmd.Env = append(cmd.Env, "ERS_UPSTREAM="+s.o.Account.Upstream(s.o.Upstream))
 	}
@@ -427,7 +504,7 @@ func (s *Supervisor) runOnce(ctx context.Context) result {
 		case <-register.C:
 			if !res.registered && done != nil && !stopping {
 				stopping = true
-				res.reason, res.detail = ReasonRegistration, fmt.Sprintf("EchoVRCE did not take the registration within %s", s.o.RegisterTimeout)
+				res.reason, res.detail = ReasonRegistration, fmt.Sprintf("EchoVRCE did not take the registration within %s; is UDP port %d open to the internet?", s.o.RegisterTimeout, s.o.Port)
 				_ = cmd.Process.Signal(syscall.SIGINT)
 				kill.Reset(s.o.StopTimeout)
 			}
@@ -456,6 +533,12 @@ func (s *Supervisor) runOnce(ctx context.Context) result {
 			s.mu.Lock()
 			s.proc, s.stdin = nil, nil
 			s.mu.Unlock()
+			if res.reason == ReasonSignIn {
+				if err := auth.Unlink(s.o.Home); err != nil {
+					s.logf("cannot drop the old sign-in: %v", err)
+				}
+				return res
+			}
 			res.clean = res.reason == "" && res.code == 0
 			if !res.clean && res.detail == "" {
 				if res.detail = last; last == "" {
@@ -505,6 +588,10 @@ func (s *Supervisor) handle(ev event, res *result) {
 		s.checked = false // ask about the account again before the next start
 		s.mu.Unlock()
 		res.reason, res.detail = ReasonRegistration, "EchoVRCE refused the server: "+ev.text
+	case kindSignedOut:
+		if s.byCode() {
+			res.reason, res.detail = ReasonSignIn, ev.text
+		}
 	case kindNoGuild:
 		s.logf("the host account has the server host role in none of the guilds: the server registers but gets no matches. Ask a guild's admin for the role")
 	}
@@ -667,9 +754,20 @@ func (s *Supervisor) command(text string) {
 		} else {
 			s.logf("nothing to do: the server isn't running or already waits to restart")
 		}
+	case "sign-out":
+		if !s.byCode() {
+			s.logf("this server signs in with the host's Discord ID and password; there is no sign-in of its own to drop")
+			return
+		}
+		if err := auth.Unlink(s.o.Home); err != nil {
+			s.logf("cannot drop the sign-in: %v", err)
+			return
+		}
+		s.logf("signed out; restarting to ask for a new code")
+		s.Restart()
 	case "help":
-		s.logf("commands: status, restart, drain (restart once nobody plays here), help (stop with the panel's stop button or Ctrl+C)")
+		s.logf("commands: status, restart, drain (restart once nobody plays here), sign-out (sign in with another account), help (stop with the panel's stop button or Ctrl+C)")
 	default:
-		s.logf("unknown command %q (try: status, restart, drain, help)", cmd)
+		s.logf("unknown command %q (try: status, restart, drain, sign-out, help)", cmd)
 	}
 }

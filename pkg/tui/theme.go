@@ -54,6 +54,8 @@ func StateLabel(state string) string {
 		return "ready"
 	case "in_session":
 		return "in match"
+	case "awaiting_approval":
+		return "to approve"
 	case "backoff":
 		return "retrying"
 	default:

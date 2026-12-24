@@ -16,13 +16,17 @@ const FileName = "status.json"
 type State string
 
 const (
-	StateStarting   State = "starting"   // process launched, not registered yet
-	StateRegistered State = "registered" // waiting for a match
-	StateInSession  State = "in_session" // hosting a match
-	StateStopping   State = "stopping"   // shutting down
-	StateBackoff    State = "backoff"    // waiting before a restart after an error
-	StateFailed     State = "failed"     // error that needs a settings change
-	StateStopped    State = "stopped"
+	StateStarting State = "starting" // process launched, not registered yet
+	// StateAwaitingApproval: the server has no sign-in yet, printed a code and
+	// waits until the host approves it at SignInURL; a new code follows when
+	// one runs out.
+	StateAwaitingApproval State = "awaiting_approval"
+	StateRegistered       State = "registered" // waiting for a match
+	StateInSession        State = "in_session" // hosting a match
+	StateStopping         State = "stopping"   // shutting down
+	StateBackoff          State = "backoff"    // waiting before a restart after an error
+	StateFailed           State = "failed"     // error that needs a settings change
+	StateStopped          State = "stopped"
 )
 
 // Idle reports whether an instance can be restarted without dropping players.
@@ -55,6 +59,9 @@ type Status struct {
 	Players int `json:"players,omitempty"`
 	// Account is the EchoVRCE name the server signs in with.
 	Account string `json:"account,omitempty"`
+	// SignInURL and SignInExpires are set in StateAwaitingApproval only.
+	SignInURL     string    `json:"sign_in_url,omitempty"`
+	SignInExpires time.Time `json:"sign_in_expires,omitzero"`
 
 	// Health, from Echo-RS's log. ServerDB is the matchmaker's socket:
 	// "connected" or "disconnected" since ServerDBSince; ServerDBReconnects

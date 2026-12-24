@@ -28,6 +28,7 @@ while [ $# -gt 0 ]; do
 done
 trap 'exit 0' INT
 echo "$* $ERS_UPSTREAM" > "$HOME_DIR/started"
+[ -f "$HOME_DIR/signed-out" ] && { rm "$HOME_DIR/signed-out"; echo "2026-12-24T13:00:00.1Z ERROR EchoVRCE refused the sign-in (401: invalid or expired refresh token): sign in with Discord again"; exit 0; }
 [ -f "$HOME_DIR/refuse" ] && { rm "$HOME_DIR/refuse"; echo "2026-12-24T13:00:00.1Z ERROR the backend refused the first game server: none will try again (fix the setup, then restart the server) instance=0 reason=\"no guild\""; while :; do sleep 0.05; done; }
 echo "2026-12-24T13:00:00.1Z DEBUG registered instance=0 server_id=77 external_ip=192.0.2.7"
 echo "2026-12-24T13:00:00.1Z  INFO hello"
@@ -201,10 +202,71 @@ func TestSignIn(t *testing.T) {
 	}
 }
 
+// Without a password the server shows a link, starts once it is approved, keeps
+// the sign-in, and asks again when EchoVRCE drops it or the host signs it out.
+func TestSignInByCode(t *testing.T) {
+	var mu sync.Mutex
+	asked, approved := 0, false
+	mux := http.NewServeMux()
+	mux.HandleFunc("/v2/rpc/device/auth/request", func(w http.ResponseWriter, _ *http.Request) {
+		mu.Lock()
+		defer mu.Unlock()
+		asked++
+		w.Write([]byte(`{"code":"AJ52","expires_in":300}`))
+	})
+	mux.HandleFunc("/v2/rpc/device/auth/poll", func(w http.ResponseWriter, _ *http.Request) {
+		mu.Lock()
+		defer mu.Unlock()
+		if !approved {
+			w.Write([]byte(`{"status":"pending"}`))
+			return
+		}
+		w.Write([]byte(`{"status":"verified","access_token":"e30.eyJ1c24iOiJob3N0In0.x","refresh_token":"r"}`))
+	})
+	srv := httptest.NewServer(mux)
+	defer srv.Close()
+	approve := func(v bool) { mu.Lock(); approved = v; mu.Unlock() }
+	var home string
+	s, out := start(t, func(o *Options) {
+		home, o.SignInPoll = o.Home, 10*time.Millisecond
+		o.Account, o.Auth = auth.Account{}, &auth.Client{HTTPURI: srv.URL}
+	})
+	waits := func() bool {
+		st := s.Status()
+		return st.State == status.StateAwaitingApproval && st.SignInURL == "https://echovrce.com/login/device?code=AJ52" && st.PID == 0
+	}
+	eventually(t, "the link", out, waits)
+	approve(true)
+	eventually(t, "registered", out, registered(s))
+	args, _ := os.ReadFile(filepath.Join(home, "started"))
+	if !strings.Contains(string(args), "account.json") && s.Status().Account != "host" || s.Status().SignInURL != "" {
+		t.Errorf("args %s, status %+v", args, s.Status())
+	}
+	// A restart keeps the sign-in.
+	s.Restart()
+	eventually(t, "a restart", out, func() bool { return s.Status().Restarts == 1 && registered(s)() })
+	if asked != 1 {
+		t.Errorf("asked for %d codes", asked)
+	}
+	// EchoVRCE dropped it.
+	approve(false)
+	os.WriteFile(filepath.Join(home, "signed-out"), nil, 0o644)
+	s.Restart()
+	eventually(t, "a new link", out, waits)
+	approve(true)
+	eventually(t, "registered again", out, registered(s))
+	approve(false)
+	os.WriteFile(filepath.Join(home, "control"), []byte("sign-out\n"), 0o644)
+	eventually(t, "a link after signing out", out, waits)
+	if strings.Contains(out.String(), "refresh_token") {
+		t.Errorf("console: %s", out)
+	}
+}
+
 // A missing or refused account is said on the console, and nothing starts.
 func TestBadAccount(t *testing.T) {
 	for want, acc := range map[string]auth.Account{
-		"Set EVR_DISCORD_ID and EVR_PASSWORD": {},
+		"Set EVR_DISCORD_ID and EVR_PASSWORD": {Password: "right&1"},
 		"did not accept the Discord ID":       {DiscordID: "100000000000000001", Password: "wrong"},
 		"17 to 20 digits":                     {DiscordID: "me", Password: "right&1"},
 	} {

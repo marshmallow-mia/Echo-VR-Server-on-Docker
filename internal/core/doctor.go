@@ -132,6 +132,22 @@ func parentDir(p string) string {
 
 // accountCheck says whether EchoVRCE takes the servers' account.
 func (a *App) accountCheck(ctx context.Context) Check {
+	if a.Secrets.Account().Password == "" {
+		list, err := a.SignIns(ctx)
+		if err != nil {
+			return check("account", Warn, "cannot read the servers' sign-ins: "+err.Error(), "")
+		}
+		var open []string
+		for _, s := range list {
+			if !s.SignedIn {
+				open = append(open, s.Server)
+			}
+		}
+		if len(open) > 0 {
+			return check("account", Warn, "not signed in: "+strings.Join(open, ", "), "open each server's link: evr-docker account status, or c in the dashboard")
+		}
+		return check("account", OK, fmt.Sprintf("%d server(s) signed in", len(list)), "")
+	}
 	const fix = "evr-docker account set, or c in the dashboard"
 	name, err := CheckAccount(ctx, a.Secrets.Account())
 	switch {

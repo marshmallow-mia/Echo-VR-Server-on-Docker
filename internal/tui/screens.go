@@ -79,11 +79,12 @@ func (m *model) startWizard() {
 					"Everything can be changed later, here or with the evr-docker command."),
 		),
 		huh.NewGroup(
-			huh.NewInput().Title("Discord ID").Description("Of the account that hosts: Discord, Developer Mode on, Copy User ID.").
-				Value(&an.Account.DiscordID).Validate(auth.ValidDiscordID),
-			huh.NewInput().Title("EchoVRCE password").Description("The password of your EchoVRCE account, not Discord's.").
-				EchoMode(huh.EchoModePassword).Value(&an.Account.Password).Validate(notEmpty("the password")),
-		).Title("EchoVRCE account"),
+			huh.NewNote().Title("Sign-in").Description(
+				"Each server shows a link the first time it starts: open it and\n"+
+					"approve the server with your EchoVRCE host account.\n\n"+
+					"To use a Discord ID and EchoVRCE password for all servers\n"+
+					"instead, press c in the dashboard afterwards."),
+		),
 		huh.NewGroup(
 			huh.NewInput().Title("How many servers?").Value(&servers).Validate(intRange(0, 64)),
 			huh.NewInput().Title("First UDP port").Description("Servers use consecutive ports from here. Forward them 1:1 (same numbers) if the host is behind NAT.").
@@ -459,6 +460,10 @@ func (m *model) loadAccount() tea.Cmd {
 		ctx, cancel := context.WithTimeout(m.ctx, 20*time.Second)
 		defer cancel()
 		info := &accountInfo{}
+		if app.Secrets.Account().Password == "" {
+			info.servers, info.err = app.SignIns(ctx)
+			return accountMsg(info)
+		}
 		info.discordID = app.Secrets.Account().DiscordID
 		info.username, info.err = core.CheckAccount(ctx, app.Secrets.Account())
 		return accountMsg(info)
@@ -516,11 +521,22 @@ func (m *model) renderAccount() string {
 		b.WriteString(m.spin.View() + " asking EchoVRCE …\n")
 	case a.err != nil:
 		b.WriteString(ui.Error.Render(m.wrap(a.err.Error(), 0)) + "\n")
+	case a.discordID == "":
+		if len(a.servers) == 0 {
+			b.WriteString("No servers yet.\n")
+		}
+		for _, s := range a.servers {
+			style := ui.Warning
+			if s.SignedIn {
+				style = ui.Success
+			}
+			b.WriteString(ui.Bold.Render(s.Server) + "  " + style.Render(s.Text()) + "\n")
+		}
 	default:
 		b.WriteString(ui.Success.Render("signed in as "+a.username) + ui.Subtle.Render("  Discord ID "+a.discordID) + "\n")
 	}
 	b.WriteString("\n" + ui.Subtle.Render(m.wrap("How it works: "+core.SignInNote+".", 0)) + "\n")
-	b.WriteString(m.footer(ui.K("p", "set the account"), ui.K("r", "check again"), ui.K("esc", "back")))
+	b.WriteString(m.footer(ui.K("p", "use a password"), ui.K("r", "check again"), ui.K("esc", "back")))
 	return b.String()
 }
 

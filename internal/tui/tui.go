@@ -19,6 +19,7 @@ import (
 	"github.com/marshmallow-mia/Echo-VR-Server-on-Docker/v3/internal/core"
 	"github.com/marshmallow-mia/Echo-VR-Server-on-Docker/v3/internal/hostcfg"
 	"github.com/marshmallow-mia/Echo-VR-Server-on-Docker/v3/pkg/match"
+	"github.com/marshmallow-mia/Echo-VR-Server-on-Docker/v3/pkg/status"
 	"github.com/marshmallow-mia/Echo-VR-Server-on-Docker/v3/pkg/supervisor"
 	ui "github.com/marshmallow-mia/Echo-VR-Server-on-Docker/v3/pkg/tui"
 	"github.com/marshmallow-mia/Echo-VR-Server-on-Docker/v3/pkg/updates"
@@ -100,6 +101,7 @@ type model struct {
 }
 
 type accountInfo struct {
+	servers             []core.SignIn // each server's own, without a stored password
 	discordID, username string
 	err                 error
 }
@@ -407,6 +409,9 @@ func (m *model) refreshTable() {
 		if s.Status != nil && s.Status.LastError != "" && (s.State() == "failed" || s.State() == "backoff") {
 			note = s.Status.LastError
 		}
+		if s.State() == string(status.StateAwaitingApproval) {
+			note = "approve: " + s.Status.SignInURL
+		}
 		rows = append(rows, table.Row{s.Instance.Name, strconv.Itoa(s.Instance.Port), ui.StateLabel(s.State()), runtime, reg, matches, restarts, note})
 	}
 	m.table.SetRows(rows)
@@ -643,12 +648,20 @@ func (m *model) matchDetail() string {
 	return "\n" + ui.Subtle.Render(ui.Truncate(s.Instance.Name+" "+line, m.width-2))
 }
 
-// accountDetail says that the servers have no account to register with.
+// accountDetail shows the links of servers that wait for their approval.
 func (m *model) accountDetail() string {
-	if m.app == nil || len(m.servers) == 0 || m.app.Secrets.Account().Complete() {
-		return ""
+	var b strings.Builder
+	for _, s := range m.servers {
+		if s.State() != string(status.StateAwaitingApproval) {
+			continue
+		}
+		until := ""
+		if !s.Status.SignInExpires.IsZero() {
+			until = " by " + s.Status.SignInExpires.Local().Format("15:04")
+		}
+		b.WriteString("\n" + ui.Warning.Render(fmt.Sprintf("%s waits for its sign-in: approve it with the host account%s at ", s.Instance.Name, until)) + s.Status.SignInURL)
 	}
-	return "\n" + ui.Warning.Render(m.wrap("The servers have no EchoVRCE account yet: press c to enter your Discord ID and EchoVRCE password.", 0))
+	return b.String()
 }
 
 func (m *model) renderBusy() string {

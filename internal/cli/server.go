@@ -69,14 +69,17 @@ func serverCmd(g *globals) *cobra.Command {
 				return err
 			}
 			type row struct {
-				Name, State, Runtime, PublicIP, Session, Drift, Error string
-				Port, Restarts, Sessions                              int
+				Name, State, Runtime, PublicIP, Session, Drift, Error, Approve string
+				Port, Restarts, Sessions                                       int
 			}
 			var rows []row
 			for _, s := range servers {
 				r := row{Name: s.Instance.Name, Port: s.Instance.Port, State: s.State(), Drift: s.Drift}
 				if s.Status != nil {
 					r.Runtime, r.Session, r.Error = s.Status.RuntimeVersion, s.Status.Session, s.Status.LastError
+					if s.Running() {
+						r.Approve = s.Status.SignInURL
+					}
 					if s.Status.PublicIP != "" {
 						r.PublicIP = fmt.Sprintf("%s:%d", s.Status.PublicIP, s.Status.Port)
 					}
@@ -94,6 +97,8 @@ func serverCmd(g *globals) *cobra.Command {
 					note := r.Drift
 					if note != "" {
 						note = "needs apply: " + note
+					} else if r.Approve != "" {
+						note = "approve: " + r.Approve
 					} else if r.State == string(status.StateFailed) || r.State == string(status.StateBackoff) {
 						note = r.Error
 					}
@@ -291,6 +296,9 @@ func serverCmd(g *globals) *cobra.Command {
 				if st := s.Status; st != nil {
 					fmt.Fprintf(w, "Since:     %s\nRuntime:   %s\nRegistered: %s\nMatches:   %d\nRestarts:  %d\n",
 						st.Since.Local().Format(time.DateTime), st.RuntimeVersion, orDash(st.PublicIP), st.SessionsTotal, st.Restarts)
+					if st.SignInURL != "" {
+						fmt.Fprintf(w, "Approve:   %s\n", st.SignInURL)
+					}
 					if st.LastError != "" {
 						fmt.Fprintf(w, "Last error: %s (%s)\n", st.LastError, st.Reason)
 					}
