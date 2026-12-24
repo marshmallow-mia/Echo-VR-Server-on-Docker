@@ -8,7 +8,7 @@ import (
 	"sync"
 	"testing"
 
-	"github.com/marshmallow-mia/Echo-VR-Server-on-Docker/v2/pkg/status"
+	"github.com/marshmallow-mia/Echo-VR-Server-on-Docker/v3/pkg/status"
 )
 
 func TestWatcherTransitions(t *testing.T) {

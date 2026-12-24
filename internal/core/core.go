@@ -15,14 +15,11 @@ import (
 	"strconv"
 	"time"
 
-	"github.com/marshmallow-mia/Echo-VR-Server-on-Docker/v2/internal/docker"
-	"github.com/marshmallow-mia/Echo-VR-Server-on-Docker/v2/internal/hostcfg"
-	"github.com/marshmallow-mia/Echo-VR-Server-on-Docker/v2/pkg/game"
-	"github.com/marshmallow-mia/Echo-VR-Server-on-Docker/v2/pkg/instance"
-	"github.com/marshmallow-mia/Echo-VR-Server-on-Docker/v2/pkg/nevr"
-	"github.com/marshmallow-mia/Echo-VR-Server-on-Docker/v2/pkg/nevr/auth"
-	"github.com/marshmallow-mia/Echo-VR-Server-on-Docker/v2/pkg/nevr/config"
-	"github.com/marshmallow-mia/Echo-VR-Server-on-Docker/v2/pkg/status"
+	"github.com/marshmallow-mia/Echo-VR-Server-on-Docker/v3/internal/docker"
+	"github.com/marshmallow-mia/Echo-VR-Server-on-Docker/v3/internal/hostcfg"
+	"github.com/marshmallow-mia/Echo-VR-Server-on-Docker/v3/pkg/echors"
+	"github.com/marshmallow-mia/Echo-VR-Server-on-Docker/v3/pkg/instance"
+	"github.com/marshmallow-mia/Echo-VR-Server-on-Docker/v3/pkg/status"
 )
 
 // Container labels.
@@ -83,36 +80,8 @@ func (a *App) Save() error {
 	return a.Secrets.Save(a.Dir)
 }
 
-// Store is the nevr-runtime store.
-func (a *App) Store() nevr.Store { return nevr.Store{Dir: a.Cfg.NevrDir()} }
-
-// Games is the game installer.
-func (a *App) Games(progress func(game.Progress)) game.Installer {
-	return game.Installer{Dir: a.Cfg.GameDir(), Progress: progress}
-}
-
-// Auth is a backend client for the configured account.
-func (a *App) Auth() *auth.Client {
-	uri := a.Cfg.Defaults.HTTPURI
-	if uri == "" {
-		uri = config.DefaultHTTPURI
-	}
-	return &auth.Client{HTTPURI: uri, HTTPKey: a.Secrets[config.EnvHTTPKey]}
-}
-
-// Login checks the configured account.
-func (a *App) Login(ctx context.Context) (auth.Session, error) {
-	if a.Secrets[config.EnvPassword] == "" {
-		if a.DeviceLinked() {
-			return a.refreshDevice(ctx)
-		}
-		return auth.Session{}, ErrSignInByCode
-	}
-	if m := a.Secrets.Missing(); len(m) > 0 {
-		return auth.Session{}, fmt.Errorf("%w (%v missing)", ErrNoAccount, m)
-	}
-	return a.Auth().Login(ctx, a.Secrets[config.EnvDiscordID], a.Secrets[config.EnvPassword])
-}
+// Store is the Echo-RS store.
+func (a *App) Store() echors.Store { return echors.Store{Dir: a.Cfg.StoreDir()} }
 
 // Server is the combined view of one configured instance.
 type Server struct {
@@ -207,21 +176,11 @@ func (a *App) spec(in hostcfg.Instance) docker.ContainerSpec {
 	env := append([]string{
 		"EVR_INSTANCE=" + in.Name,
 		"EVR_PORT=" + strconv.Itoa(in.Port),
-		"EVR_GAME_DIR=/opt/echovr/game/" + game.CurrentLink,
-		"EVR_NEVR_DIR=/opt/echovr/nevr",
 	}, set.Env()...)
-	if set.Runtime == "" || set.Runtime == "current" {
-		// A pinned server runs its release with the runtime's own update off
-		// whatever the policy is (the supervisor's default), so a change of
-		// the policy doesn't recreate it.
-		env = append(env, a.Cfg.Runtime.SelfUpdateEnv()...)
-	}
 	env = append(env, a.Secrets.GameEnv()...)
 	res := a.Cfg.EffectiveResources(in)
 	var ports []docker.Port
-	for _, proto := range []string{"udp", "tcp"} {
-		ports = append(ports, docker.Port{Port: in.Port, Proto: proto, HostIP: a.Cfg.BindIP})
-	}
+	ports = append(ports, docker.Port{Port: in.Port, Proto: "udp", HostIP: a.Cfg.BindIP})
 	return docker.ContainerSpec{
 		Name:  a.containerName(in.Name),
 		Image: a.Cfg.Image,
@@ -232,8 +191,7 @@ func (a *App) spec(in hostcfg.Instance) docker.ContainerSpec {
 		},
 		Binds: []string{
 			a.Cfg.InstanceDir(in.Name) + ":/home/container",
-			a.Cfg.GameDir() + ":/opt/echovr/game:ro",
-			a.Cfg.NevrDir() + ":/opt/echovr/nevr:ro",
+			a.Cfg.StoreDir() + ":/opt/echovr/echo-rs:ro",
 		},
 		Ports:       ports,
 		NanoCPUs:    int64(res.CPUs * 1e9),
@@ -270,13 +228,10 @@ func (a *App) Apply(ctx context.Context, force bool, progress func(string)) ([]s
 			return nil, err
 		}
 	}
-	if a.Secrets[config.EnvDiscordID] == "" && a.DeviceLinked() && len(a.Cfg.Instances) > 0 {
-		if _, err := a.Login(ctx); err != nil { // fills in the Discord ID
+	if len(a.Cfg.Instances) > 0 {
+		if err := os.MkdirAll(a.Cfg.StoreDir(), 0o755); err != nil { // else Docker makes it, as root
 			return nil, err
 		}
-	}
-	if m := a.Secrets.Missing(); len(m) > 0 && len(a.Cfg.Instances) > 0 {
-		return nil, fmt.Errorf("%w (%v missing)", ErrNoAccount, m)
 	}
 	servers, err := a.Servers(ctx)
 	if err != nil {
@@ -367,7 +322,7 @@ func (a *App) prepareInstanceDir(name string) error {
 	if err := os.Chown(dir, a.Cfg.UID, a.Cfg.UID); err != nil && os.Geteuid() == 0 {
 		return err
 	}
-	return a.installDeviceLink(name, false)
+	return nil
 }
 
 func (a *App) ensureImage(ctx context.Context, progress func(string)) error {
@@ -412,7 +367,7 @@ func (a *App) Stop(ctx context.Context, name string) error {
 	return d.Stop(ctx, s.Container.ID, StopTimeout)
 }
 
-// Restart restarts the container. With soft, only the game process restarts
+// Restart restarts the container. With soft, only the server process restarts
 // (via the supervisor), which is faster and keeps the container.
 func (a *App) Restart(ctx context.Context, name string, soft bool) error {
 	s, err := a.Server(ctx, name)
@@ -423,11 +378,7 @@ func (a *App) Restart(ctx context.Context, name string, soft bool) error {
 		return a.Start(ctx, name)
 	}
 	if soft {
-		p := filepath.Join(a.Cfg.InstanceDir(name), "control")
-		if err := os.WriteFile(p, []byte("restart\n"), 0o644); err != nil {
-			return err
-		}
-		return os.Chown(p, a.Cfg.UID, a.Cfg.UID)
+		return a.writeOwned(filepath.Join(a.Cfg.InstanceDir(name), "control"), []byte("restart\n"))
 	}
 	d, _ := a.Docker()
 	return d.Restart(ctx, s.Container.ID, StopTimeout)
@@ -458,7 +409,7 @@ func (a *App) AddInstances(n int, settings instance.Settings) ([]hostcfg.Instanc
 }
 
 // RemoveInstance drops an instance from the config; with purge its data
-// directory (prefix, logs, credentials) is deleted too.
+// directory (sign-in, matches) is deleted too.
 func (a *App) RemoveInstance(name string, purge bool) error {
 	idx := -1
 	for i, in := range a.Cfg.Instances {

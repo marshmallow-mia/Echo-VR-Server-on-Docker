@@ -14,14 +14,14 @@ import (
 	"sync"
 	"time"
 
-	"github.com/marshmallow-mia/Echo-VR-Server-on-Docker/v2/internal/core"
-	"github.com/marshmallow-mia/Echo-VR-Server-on-Docker/v2/internal/hostcfg"
-	"github.com/marshmallow-mia/Echo-VR-Server-on-Docker/v2/pkg/metrics"
-	"github.com/marshmallow-mia/Echo-VR-Server-on-Docker/v2/pkg/notify"
-	"github.com/marshmallow-mia/Echo-VR-Server-on-Docker/v2/pkg/selfupdate"
-	"github.com/marshmallow-mia/Echo-VR-Server-on-Docker/v2/pkg/status"
-	"github.com/marshmallow-mia/Echo-VR-Server-on-Docker/v2/pkg/update"
-	"github.com/marshmallow-mia/Echo-VR-Server-on-Docker/v2/pkg/updates"
+	"github.com/marshmallow-mia/Echo-VR-Server-on-Docker/v3/internal/core"
+	"github.com/marshmallow-mia/Echo-VR-Server-on-Docker/v3/internal/hostcfg"
+	"github.com/marshmallow-mia/Echo-VR-Server-on-Docker/v3/pkg/metrics"
+	"github.com/marshmallow-mia/Echo-VR-Server-on-Docker/v3/pkg/notify"
+	"github.com/marshmallow-mia/Echo-VR-Server-on-Docker/v3/pkg/selfupdate"
+	"github.com/marshmallow-mia/Echo-VR-Server-on-Docker/v3/pkg/status"
+	"github.com/marshmallow-mia/Echo-VR-Server-on-Docker/v3/pkg/update"
+	"github.com/marshmallow-mia/Echo-VR-Server-on-Docker/v3/pkg/updates"
 )
 
 // Agent watches the servers of one evr-docker host.
@@ -144,15 +144,13 @@ func UpdateEvent(e updates.Event, host string) notify.Event {
 		Text: "Installed: " + st.Installed + ". Install it in evr-docker (U: updates) or with `evr-docker update apply " + e.Component.Name() + "`."}
 }
 
-// Components are the parts evr-docker updates: itself, the game files and
-// nevr-runtime.
+// Components are the parts evr-docker updates: itself and Echo-RS.
 func Components(app *core.App, log func(string)) []updates.Component {
 	self := &updates.Self{U: &selfupdate.Updater{Repo: core.Repo, Binary: "evr-docker", Current: core.Version}, After: PostUpdate(app.Dir)}
-	game := &updates.Game{In: app.Games(nil)}
 	rt := &updates.Runtime{U: Updater(app, log), Policy: func() update.Policy {
 		return update.Policy{Channel: app.Cfg.Runtime.Channel, Pinned: app.Cfg.Runtime.Pinned}
 	}}
-	return []updates.Component{self, game, rt}
+	return []updates.Component{self, rt}
 }
 
 // PostUpdate runs the new binary's post-update step and restarts the agent

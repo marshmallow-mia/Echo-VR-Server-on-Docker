@@ -9,13 +9,15 @@ import (
 // Display names of game types and levels; others are shown as they are.
 var (
 	GameTypeNames = map[string]string{
-		"echo_arena":          "Arena",
-		"echo_arena_private":  "Arena (private)",
-		"echo_combat":         "Combat",
-		"echo_combat_private": "Combat (private)",
-		"social_2.0":          "Lobby",
-		"social_2.0_private":  "Lobby (private)",
-		"social_2.0_npe":      "Lobby (tutorial)",
+		"echo_arena":           "Arena",
+		"echo_arena_private":   "Arena (private)",
+		"echo_arena_public_ai": "Arena vs AI",
+		"echo_arena_practice":  "Arena practice",
+		"echo_combat":          "Combat",
+		"echo_combat_private":  "Combat (private)",
+		"social_2.0":           "Lobby",
+		"social_2.0_private":   "Lobby (private)",
+		"social_2.0_npe":       "Lobby (tutorial)",
 	}
 	LevelNames = map[string]string{
 		"mpl_arena_a":           "Arena",
@@ -55,7 +57,7 @@ func Line(m Match) string {
 		parts = append(parts, mode)
 	}
 	if m.Blue != nil && m.Orange != nil && !IsLobby(m.GameType) {
-		parts = append(parts, fmt.Sprintf("blue %s – %s orange", Points(m.Blue.Points, m.Percent), Points(m.Orange.Points, m.Percent)))
+		parts = append(parts, fmt.Sprintf("blue %s – %s orange", Points(m.Blue.Points), Points(m.Orange.Points)))
 	}
 	switch {
 	case m.ClockDisplay != "":
@@ -63,22 +65,42 @@ func Line(m Match) string {
 	case m.Round > 0:
 		parts = append(parts, fmt.Sprintf("round %d", m.Round))
 	}
-	if m.API == APIOn || m.Players > 0 {
-		parts = append(parts, fmt.Sprintf("%d players", m.Players))
-	}
-	if m.Paused != "" {
-		parts = append(parts, m.Paused)
-	}
-	if len(parts) == 0 {
-		return "match"
-	}
+	parts = append(parts, fmt.Sprintf("%d players", m.Players))
 	return strings.Join(parts, " · ")
 }
 
-// Points formats a score: goals as a number, combat's capture progress in percent.
-func Points(v float64, percent bool) string {
-	if percent {
-		return fmt.Sprintf("%.0f%%", v)
+// Points formats a score.
+func Points(v float64) string { return strconv.FormatFloat(v, 'f', -1, 64) }
+
+// IsLobby reports whether a game type is a social lobby rather than a match.
+func IsLobby(gameType string) bool { return strings.HasPrefix(strings.ToLower(gameType), "social") }
+
+// gameTypes and levels turn the labels in Echo-RS's status file back into the
+// game's own names, which match.json holds.
+var (
+	gameTypes = map[string]string{
+		"Arena (public)":         "echo_arena",
+		"Arena (private)":        "echo_arena_private",
+		"Arena vs AI":            "echo_arena_public_ai",
+		"Arena practice":         "echo_arena_practice",
+		"Combat (public)":        "echo_combat",
+		"Combat (private)":       "echo_combat_private",
+		"Social lobby":           "social_2.0",
+		"Social lobby (private)": "social_2.0_private",
 	}
-	return strconv.FormatFloat(v, 'f', -1, 64)
+	levels = map[string]string{
+		"Arena":              "mpl_arena_a",
+		"Lobby":              "mpl_lobby_b2",
+		"Combat: Dyson":      "mpl_combat_dyson",
+		"Combat: Combustion": "mpl_combat_combustion",
+		"Combat: Fission":    "mpl_combat_fission",
+		"Combat: Gauss":      "mpl_combat_gauss",
+	}
+)
+
+func nameOf(names map[string]string, label string) string {
+	if n, ok := names[label]; ok {
+		return n
+	}
+	return label
 }

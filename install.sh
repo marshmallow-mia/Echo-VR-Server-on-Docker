@@ -55,15 +55,6 @@ if ! command -v docker >/dev/null 2>&1; then
     *) echo "Install Docker before the setup: curl -fsSL https://get.docker.com | sh" ;;
   esac
 fi
-if ! command -v rsync >/dev/null 2>&1; then
-  # The game files are downloaded with rsync.
-  if command -v apt-get >/dev/null 2>&1; then
-    echo "Installing rsync…"
-    apt-get install -y -qq rsync >/dev/null 2>&1 || { apt-get update -qq && apt-get install -y -qq rsync >/dev/null; }
-  else
-    echo "Install rsync to download the game files."
-  fi
-fi
 if [ -z "${EVR_NO_INIT:-}" ] && [ -t 1 ] && [ -r /dev/tty ]; then
   exec /usr/local/bin/evr-docker init < /dev/tty
 fi

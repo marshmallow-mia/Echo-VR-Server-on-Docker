@@ -16,7 +16,7 @@ func TestOldRuntimeAutoUpdateMoves(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if cfg.Updates.Runtime != c.want || cfg.Updates.CheckHours != 3 || cfg.Updates.Self != "notify" || cfg.Updates.Game != "notify" {
+		if cfg.Updates.Runtime != c.want || cfg.Updates.CheckHours != 3 || cfg.Updates.Self != "notify" {
 			t.Errorf("auto_update %s → %+v", c.auto, cfg.Updates)
 		}
 		if err := cfg.Save(dir); err != nil {
@@ -31,60 +31,97 @@ func TestOldRuntimeAutoUpdateMoves(t *testing.T) {
 
 func TestBadUpdateSettingsRejected(t *testing.T) {
 	cfg := New()
-	cfg.Updates.Game, cfg.Updates.Window = "sometimes", "4-6"
+	cfg.Updates.Self, cfg.Updates.Window = "sometimes", "4-6"
 	err := cfg.Validate()
-	if err == nil || !strings.Contains(err.Error(), "updates.game") || !strings.Contains(err.Error(), "updates.window") {
+	if err == nil || !strings.Contains(err.Error(), "updates.self") || !strings.Contains(err.Error(), "updates.window") {
 		t.Errorf("got %v", err)
 	}
 }
 
-// A config from before runtime.updater keeps evr-docker updating, on nEVR's
-// stable channel (no nEVR channel follows GitHub's releases); a pin stays.
-func TestOldRuntimeChannelMigrates(t *testing.T) {
-	for _, c := range []struct{ in, channel, pinned string }{
-		{"channel: pre", "stable", ""},
-		{"channel: stable", "stable", ""},
-		{"channel: pinned\n    pinned: v6.17.0", "pinned", "v6.17.0"},
-	} {
-		dir := t.TempDir()
-		old := "version: 1\nproject: evr\ndata_dir: /srv/echovr\nuid: 999\ninstances: []\nruntime:\n    " + c.in + "\n"
-		os.WriteFile(filepath.Join(dir, "config.yaml"), []byte(old), 0o644)
-		cfg, err := Load(dir)
-		if err != nil {
-			t.Fatal(err)
-		}
-		if r := cfg.Runtime; r.Updater != UpdaterHost || r.Channel != c.channel || r.Pinned != c.pinned {
-			t.Errorf("%q → %+v", c.in, r)
-		}
-		if env := strings.Join(cfg.Runtime.SelfUpdateEnv(), " "); env != "EVR_RUNTIME_UPDATER=host NEVR_UPDATE_CHANNEL=stable" {
-			t.Errorf("%q: env %s", c.in, env)
-		}
-		cfg.Save(dir)
-		if b, _ := os.ReadFile(filepath.Join(dir, "config.yaml")); !strings.Contains(string(b), "updater: evr-docker") {
-			t.Errorf("saved:\n%s", b)
-		}
-	}
-}
-
-func TestNewConfigLetsNevrUpdate(t *testing.T) {
+// A 2.x config keeps its servers, ports, regions and guilds; what was nEVR's
+// (its versions, its image, higher tick rates) moves to Echo-RS.
+func TestVersion2ConfigMoves(t *testing.T) {
+	SetVersion("3.0.0")
 	dir := t.TempDir()
-	cfg := New()
+	old := `version: 1
+project: evr
+data_dir: /srv/echovr
+image: ` + ImageRepo + `:2.3.1
+bind_ip: 192.0.2.1
+uid: 999
+defaults:
+    regions: [euw]
+    guilds: ["1"]
+    tick_rate: 400
+    empty_ttl: 60
+    publisher_lock: echovrce
+    runtime: current
+instances:
+    - name: echo-1
+      port: 6792
+    - name: arena
+      port: 6800
+      disabled: true
+      guilds: ["2", "3"]
+      runtime: v6.17.0
+runtime:
+    updater: evr-docker
+    channel: pinned
+    pinned: v6.17.0
+updates:
+    self: auto
+    game: auto
+    runtime: "off"
+metrics:
+    listen: ""
+`
+	os.WriteFile(filepath.Join(dir, "config.yaml"), []byte(old), 0o644)
+	cfg, err := Load(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
 	if err := cfg.Save(dir); err != nil {
 		t.Fatal(err)
 	}
-	cfg, err := Load(dir)
-	if err != nil || cfg.Runtime.Updater != UpdaterNevr || cfg.Runtime.Channel != "stable" {
-		t.Fatalf("%+v %v", cfg.Runtime, err)
+	if cfg, err = Load(dir); err != nil { // and again from the new file
+		t.Fatal(err)
 	}
-	if env := strings.Join(cfg.Runtime.SelfUpdateEnv(), " "); env != "EVR_RUNTIME_UPDATER=nevr NEVR_UPDATE_CHANNEL=stable" {
-		t.Errorf("env %s", env)
+	if cfg.Version != ConfigVersion || cfg.Runtime != (RuntimePolicy{Channel: "stable"}) || cfg.Image != DefaultImage {
+		t.Errorf("version %d runtime %+v image %s", cfg.Version, cfg.Runtime, cfg.Image)
 	}
-	cfg.Runtime.Channel, cfg.Runtime.Pinned = "pinned", "v6.17.0"
-	if err := cfg.Validate(); err == nil || !strings.Contains(err.Error(), "needs runtime.updater evr-docker") {
-		t.Errorf("pinned with nevr: %v", err)
+	if cfg.BindIP != "192.0.2.1" || cfg.Updates.Self != "auto" || cfg.Updates.Runtime != "off" {
+		t.Errorf("bind %s updates %+v", cfg.BindIP, cfg.Updates)
 	}
-	cfg.Runtime.Updater = UpdaterHost
-	if env := strings.Join(cfg.Runtime.SelfUpdateEnv(), " "); !strings.Contains(env, "EVR_RUNTIME_UPDATER=host") {
+	if len(cfg.Instances) != 2 {
+		t.Fatalf("instances %+v", cfg.Instances)
+	}
+	a, b := cfg.Effective(cfg.Instances[0]), cfg.Effective(cfg.Instances[1])
+	if cfg.Instances[0].Port != 6792 || strings.Join(a.Regions, ",") != "euw" || strings.Join(a.Guilds, ",") != "1" || a.TickRate != 240 || a.Runtime != "current" {
+		t.Errorf("echo-1: %+v", a)
+	}
+	if in := cfg.Instances[1]; in.Port != 6800 || !in.Disabled || strings.Join(b.Guilds, ",") != "2,3" || b.Runtime != "current" {
+		t.Errorf("arena: %+v %+v", in, b)
+	}
+}
+
+// A pin made with Echo-RS stays.
+func TestPinStays(t *testing.T) {
+	dir := t.TempDir()
+	cfg := New()
+	cfg.Runtime = RuntimePolicy{Channel: "pinned", Pinned: "v0.8.4"}
+	if err := cfg.Save(dir); err != nil {
+		t.Fatal(err)
+	}
+	if got, err := Load(dir); err != nil || got.Runtime != cfg.Runtime {
+		t.Errorf("%+v %v", got.Runtime, err)
+	}
+}
+
+// The backend key keeps working under its 2.x name; the old account does not
+// reach the servers.
+func TestGameEnv(t *testing.T) {
+	s := Secrets{"NEVR_HTTP_KEY": "k", "NEVR_PASSWORD": "p", "NEVR_DISCORD_ID": "1"}
+	if env := strings.Join(s.GameEnv(), " "); env != "EVR_HTTP_KEY=k" {
 		t.Errorf("env %s", env)
 	}
 }

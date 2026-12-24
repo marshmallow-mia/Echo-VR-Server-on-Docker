@@ -11,26 +11,24 @@ import (
 
 	"github.com/spf13/cobra"
 
-	"github.com/marshmallow-mia/Echo-VR-Server-on-Docker/v2/internal/core"
-	"github.com/marshmallow-mia/Echo-VR-Server-on-Docker/v2/internal/hostcfg"
-	"github.com/marshmallow-mia/Echo-VR-Server-on-Docker/v2/pkg/instance"
+	"github.com/marshmallow-mia/Echo-VR-Server-on-Docker/v3/internal/core"
+	"github.com/marshmallow-mia/Echo-VR-Server-on-Docker/v3/internal/hostcfg"
+	"github.com/marshmallow-mia/Echo-VR-Server-on-Docker/v3/pkg/instance"
 )
 
 // settingsFlags binds instance settings to flags; only changed flags apply.
 type settingsFlags struct {
-	regions, guilds, runtime, lock string
-	tick, ttl                      int
-	cmd                            *cobra.Command
+	regions, guilds, runtime string
+	tick                     int
+	cmd                      *cobra.Command
 }
 
 func addSettingsFlags(cmd *cobra.Command) *settingsFlags {
 	f := &settingsFlags{cmd: cmd}
 	cmd.Flags().StringVar(&f.regions, "regions", "", "comma-separated regions (empty string clears)")
 	cmd.Flags().StringVar(&f.guilds, "guilds", "", "comma-separated guild IDs to host for (empty string clears)")
-	cmd.Flags().StringVar(&f.runtime, "runtime", "", `nevr-runtime tag or "current"`)
-	cmd.Flags().StringVar(&f.lock, "publisher-lock", "", "publisher lock (default echovrce)")
-	cmd.Flags().IntVar(&f.tick, "tick-rate", 0, "server tick rate in Hz (10-1000)")
-	cmd.Flags().IntVar(&f.ttl, "empty-ttl", 0, "seconds an empty server waits before returning to the lobby")
+	cmd.Flags().StringVar(&f.runtime, "runtime", "", `Echo-RS version or "current"`)
+	cmd.Flags().IntVar(&f.tick, "tick-rate", 0, "server tick rate in Hz (10-240)")
 	return f
 }
 
@@ -51,14 +49,8 @@ func (f *settingsFlags) apply(s *instance.Settings) {
 	if fl.Changed("runtime") {
 		s.Runtime = f.runtime
 	}
-	if fl.Changed("publisher-lock") {
-		s.PublisherLock = f.lock
-	}
 	if fl.Changed("tick-rate") {
 		s.TickRate = f.tick
-	}
-	if fl.Changed("empty-ttl") {
-		s.EmptyTTL = f.ttl
 	}
 }
 
@@ -187,7 +179,7 @@ func serverCmd(g *globals) *cobra.Command {
 			return err
 		},
 	}
-	rm.Flags().BoolVar(&purge, "purge", false, "also delete the server's data (Wine prefix, logs, credentials)")
+	rm.Flags().BoolVar(&purge, "purge", false, "also delete the server's data (sign-in, matches)")
 	cmd.AddCommand(rm)
 
 	var force bool
@@ -256,10 +248,10 @@ func serverCmd(g *globals) *cobra.Command {
 		return a.Stop(cmd.Context(), n)
 	}))
 	restart := power("restart", "Restart servers", func(a *core.App, cmd *cobra.Command, n string) error { return a.Restart(cmd.Context(), n, soft) })
-	restart.Flags().BoolVar(&soft, "soft", false, "only restart the game process, keep the container")
+	restart.Flags().BoolVar(&soft, "soft", false, "only restart the server process, keep the container")
 	cmd.AddCommand(restart)
 
-	cmd.AddCommand(apiCmd(g), telemetryCmd(g), matchCmd(g))
+	cmd.AddCommand(matchCmd(g))
 
 	var follow bool
 	var tail int
@@ -289,7 +281,7 @@ func serverCmd(g *globals) *cobra.Command {
 				return err
 			}
 			return g.print(s, func(w io.Writer) {
-				fmt.Fprintf(w, "Name:      %s\nPort:      %d (UDP+TCP)\nState:     %s\n", s.Instance.Name, s.Instance.Port, s.State())
+				fmt.Fprintf(w, "Name:      %s\nPort:      %d (UDP)\nState:     %s\n", s.Instance.Name, s.Instance.Port, s.State())
 				if s.Container != nil {
 					fmt.Fprintf(w, "Container: %s (%s)\n", s.Container.Name, s.Container.Status)
 				}

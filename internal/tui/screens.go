@@ -2,7 +2,6 @@ package tui
 
 import (
 	"context"
-	"errors"
 	"fmt"
 	"slices"
 	"strconv"
@@ -13,15 +12,12 @@ import (
 	tea "charm.land/bubbletea/v2"
 	"charm.land/huh/v2"
 
-	"github.com/marshmallow-mia/Echo-VR-Server-on-Docker/v2/internal/agent"
-	"github.com/marshmallow-mia/Echo-VR-Server-on-Docker/v2/internal/core"
-	"github.com/marshmallow-mia/Echo-VR-Server-on-Docker/v2/internal/hostcfg"
-	"github.com/marshmallow-mia/Echo-VR-Server-on-Docker/v2/pkg/game"
-	"github.com/marshmallow-mia/Echo-VR-Server-on-Docker/v2/pkg/instance"
-	"github.com/marshmallow-mia/Echo-VR-Server-on-Docker/v2/pkg/nevr"
-	"github.com/marshmallow-mia/Echo-VR-Server-on-Docker/v2/pkg/nevr/config"
-	"github.com/marshmallow-mia/Echo-VR-Server-on-Docker/v2/pkg/status"
-	ui "github.com/marshmallow-mia/Echo-VR-Server-on-Docker/v2/pkg/tui"
+	"github.com/marshmallow-mia/Echo-VR-Server-on-Docker/v3/internal/agent"
+	"github.com/marshmallow-mia/Echo-VR-Server-on-Docker/v3/internal/core"
+	"github.com/marshmallow-mia/Echo-VR-Server-on-Docker/v3/internal/hostcfg"
+	"github.com/marshmallow-mia/Echo-VR-Server-on-Docker/v3/pkg/echors"
+	"github.com/marshmallow-mia/Echo-VR-Server-on-Docker/v3/pkg/instance"
+	ui "github.com/marshmallow-mia/Echo-VR-Server-on-Docker/v3/pkg/tui"
 )
 
 // showForm opens a huh form; onSubmit runs when it is completed.
@@ -54,22 +50,6 @@ func (m *model) updateForm(msg tea.Msg) (tea.Model, tea.Cmd) {
 	return m, cmd
 }
 
-func notEmpty(what string) func(string) error {
-	return func(s string) error {
-		if strings.TrimSpace(s) == "" {
-			return errors.New(what + " is required")
-		}
-		return nil
-	}
-}
-
-func digits(s string) error {
-	if s == "" || strings.Trim(s, "0123456789") != "" {
-		return errors.New("enter digits only")
-	}
-	return nil
-}
-
 func intRange(lo, hi int) func(string) error {
 	return func(s string) error {
 		n, err := strconv.Atoi(strings.TrimSpace(s))
@@ -83,17 +63,8 @@ func intRange(lo, hi int) func(string) error {
 // startWizard opens the first-run setup.
 func (m *model) startWizard() {
 	an := &core.Answers{}
-	an.Game.Source = "mirror"
 	an.PublicIP = "auto"
 	servers, firstPort, regions := "2", strconv.Itoa(hostcfg.FirstPort), ""
-	signIn := "code"
-	signInOptions := []huh.Option[string]{
-		huh.NewOption("Sign-in code on each server's console (6.9.0+, no password stored)", "code"),
-		huh.NewOption("Discord ID and server password", "password"),
-	}
-	if core.DeviceLinkEnabled() {
-		signInOptions = append(signInOptions, huh.NewOption("Device link for the whole host (old, nevr-runtime 5.x only)", "device"))
-	}
 	bindChoices := []huh.Option[string]{huh.NewOption("all addresses (0.0.0.0)", "")}
 	for _, ip := range core.HostIPs() {
 		bindChoices = append(bindChoices, huh.NewOption(ip, ip))
@@ -101,26 +72,17 @@ func (m *model) startWizard() {
 	f := huh.NewForm(
 		huh.NewGroup(
 			huh.NewNote().Title("Welcome to evr-docker").Description(
-				"This sets up Echo VR dedicated servers with nevr-runtime on this host:\n"+
-					"your EchoVRCE host account, the game files (about 5 GB), the runtime and the servers.\n\n"+
+				"This sets up Echo VR dedicated servers with Echo-RS on this host.\n"+
+					"No game files are needed.\n\n"+
 					"Everything can be changed later, here or with the evr-docker command."),
 		),
 		huh.NewGroup(
-			huh.NewSelect[string]().Title("How should the servers sign in?").Options(signInOptions...).Value(&signIn),
 			// Broken by hand to fit an 80-column terminal: huh sizes a note before
 			// wrapping it and cuts the rest.
-			huh.NewNote().Description("Without a password, each server prints a sign-in code on its console\n"+
-				"the first time it starts (nevr-runtime 6.9.0+). Approve it at\n"+
-				"echovrce.com/device with the host account; the server keeps the\n"+
-				"sign-in. The dashboard shows the link meanwhile."),
+			huh.NewNote().Description("Each server prints a link the first time it starts. Open it and\n"+
+				"approve the server with your EchoVRCE host account; it keeps the\n"+
+				"sign-in. The dashboard shows the links."),
 		).Title("EchoVRCE account"),
-		huh.NewGroup(
-			huh.NewNote().Description(passwordNote),
-			huh.NewInput().Title("Discord user ID").Description("Discord → Settings → Advanced → Developer mode, then copy your ID.").
-				Value(&an.Account.DiscordID).Validate(digits),
-			huh.NewInput().Title("Server password").Description("The password you set for hosting with the EchoVRCE bot.").
-				EchoMode(huh.EchoModePassword).Value(&an.Account.Password).Validate(notEmpty("the password")),
-		).Title("EchoVRCE account").WithHideFunc(func() bool { return signIn != "password" }),
 		huh.NewGroup(
 			huh.NewInput().Title("How many servers?").Value(&servers).Validate(intRange(0, 64)),
 			huh.NewInput().Title("First UDP port").Description("Servers use consecutive ports from here. Forward them 1:1 (same numbers) if the host is behind NAT.").
@@ -129,15 +91,6 @@ func (m *model) startWizard() {
 			huh.NewInput().Title("Regions (optional)").Description("Comma-separated, e.g. euw. Leave empty for the backend's default.").Value(&regions),
 		).Title("Servers"),
 		huh.NewGroup(
-			huh.NewSelect[string]().Title("Game files").Options(
-				huh.NewOption("Download from the public mirror (files.echovr.de)", "mirror"),
-				huh.NewOption("Use an existing game folder on this host", "dir"),
-				huh.NewOption("Unpack an archive (.zip, .7z, .tar.*)", "archive"),
-				huh.NewOption("Skip for now", "skip"),
-			).Value(&an.Game.Source),
-			huh.NewInput().Title("Path (folder or archive)").Description("Only needed for folder or archive; the folder must contain bin/win10/echovr.exe.").Value(&an.Game.Path),
-		).Title("Game"),
-		huh.NewGroup(
 			huh.NewConfirm().Title("Start the servers when setup is done?").Value(&an.Start).Affirmative("Yes").Negative("No"),
 		),
 	)
@@ -145,29 +98,18 @@ func (m *model) startWizard() {
 	m.form = f.WithTheme(huh.ThemeFunc(huh.ThemeCharm)).WithShowHelp(true).WithWidth(90)
 	m.screen, m.back = scrForm, scrDashboard
 	m.onSubmit = func() tea.Cmd {
-		if signIn != "password" {
-			an.Account.DiscordID, an.Account.Password = "", ""
-		}
-		an.Account.DeviceLink = signIn == "device"
 		an.Servers, _ = strconv.Atoi(servers)
 		an.FirstPort, _ = strconv.Atoi(firstPort)
 		an.Regions = splitList(regions)
-		if (an.Game.Source == "dir" || an.Game.Source == "archive") && an.Game.Path == "" {
-			an.Game.Source = "skip"
-		}
 		var app *core.App
-		start := func() tea.Cmd {
-			return m.run("Setting up evr-docker", func(ctx context.Context, say func(string)) error {
-				a, err := core.Init(ctx, m.dir, *an, func(step, detail string) { say(step + ": " + detail) })
-				app = a
-				return err
-			}, func() tea.Cmd {
-				m.app = app
-				return m.loadServers()
-			})
-		}
-		m.wizardRetry = start
-		return start()
+		return m.run("Setting up evr-docker", func(ctx context.Context, say func(string)) error {
+			a, err := core.Init(ctx, m.dir, *an, func(step, detail string) { say(step + ": " + detail) })
+			app = a
+			return err
+		}, func() tea.Cmd {
+			m.app = app
+			return m.loadServers()
+		})
 	}
 }
 
@@ -223,7 +165,7 @@ func (m *model) editForm(name string) tea.Cmd {
 	if runtime == "" {
 		runtime = "current"
 	}
-	rtOpts := []huh.Option[string]{huh.NewOption("follow the host's current runtime", "current")}
+	rtOpts := []huh.Option[string]{huh.NewOption("follow the host's current version", "current")}
 	if list, err := m.app.Store().List(); err == nil {
 		for _, r := range list {
 			rtOpts = append(rtOpts, huh.NewOption("pin to "+r.Tag, r.Tag))
@@ -237,9 +179,9 @@ func (m *model) editForm(name string) tea.Cmd {
 			if s == "" {
 				return nil
 			}
-			return intRange(10, 1000)(s)
+			return intRange(10, instance.MaxTickRate)(s)
 		}),
-		huh.NewSelect[string]().Title("nevr-runtime").Options(rtOpts...).Value(&runtime),
+		huh.NewSelect[string]().Title("Echo-RS").Options(rtOpts...).Value(&runtime),
 		huh.NewConfirm().Title("Enabled").Value(&enabled),
 	).Title("Edit " + name))
 	app := m.app
@@ -271,22 +213,6 @@ func nilIfEmpty(s []string) []string {
 		return nil
 	}
 	return s
-}
-
-func installGame(ctx context.Context, app *core.App, say func(string)) error {
-	last := -2
-	_, err := app.Games(func(p game.Progress) {
-		if p.Percent >= 0 && p.Percent == last {
-			return
-		}
-		last = p.Percent
-		line := p.Step
-		if p.Percent >= 0 {
-			line += fmt.Sprintf(" %d%%", p.Percent)
-		}
-		say(strings.TrimSpace(line + " " + p.Detail))
-	}).FromMirror(ctx, "")
-	return err
 }
 
 // Runtime screen.
@@ -378,7 +304,7 @@ func (m *model) updateRuntime(msg tea.Msg) (tea.Model, tea.Cmd) {
 		}
 	case "u":
 		pol := app.Policy()
-		return m, m.run("Checking for a newer nevr-runtime", func(ctx context.Context, say func(string)) error {
+		return m, m.run("Checking for a newer Echo-RS", func(ctx context.Context, say func(string)) error {
 			cur, target, available, err := agent.Updater(app, nil).Check(ctx, pol)
 			if err != nil {
 				return err
@@ -398,39 +324,35 @@ func (m *model) updateRuntime(msg tea.Msg) (tea.Model, tea.Cmd) {
 	case "b":
 		prev := app.Store().Previous()
 		if prev == "" {
-			m.setFlash("no previous runtime to roll back to", true)
+			m.setFlash("no previous version to roll back to", true)
 			return m, nil
 		}
 		return m, m.stayOn(prev, true)
 	case "c":
-		updater, channel, pinned := app.Cfg.Runtime.Updater, app.Cfg.Runtime.Channel, app.Cfg.Runtime.Pinned
+		channel, pinned := app.Cfg.Runtime.Channel, app.Cfg.Runtime.Pinned
 		auto := app.Cfg.Updates.Runtime == "auto"
 		names := m.channels
 		if len(names) == 0 {
-			names = []string{nevr.DefaultChannel} // nEVR's manifest couldn't be read
+			names = []string{echors.DefaultChannel} // GitHub couldn't be read
 		}
 		var chOpts []huh.Option[string]
 		for _, n := range names {
 			label := n
 			if v := m.chVersions[n]; v != "" {
-				label += ": nEVR " + v
+				label += ": Echo-RS " + v
 			}
 			chOpts = append(chOpts, huh.NewOption(label, n))
 		}
 		if channel != "pinned" && !slices.Contains(names, channel) {
 			chOpts = append(chOpts, huh.NewOption(channel, channel))
 		}
-		chOpts = append(chOpts, huh.NewOption("one version: stay on it (evr-docker updates)", "pinned"))
+		chOpts = append(chOpts, huh.NewOption("one version: stay on it", "pinned"))
 		if pinned == "" {
 			pinned = app.Store().Current()
 		}
 		f := huh.NewForm(
 			huh.NewGroup(
-				huh.NewSelect[string]().Title("Who updates nevr-runtime").Options(
-					huh.NewOption("nEVR itself (from 6.18.0 on; evr-docker keeps the host DLL on the channel's release)", hostcfg.UpdaterNevr),
-					huh.NewOption("evr-docker (tried on one idle server first; nEVR's own update off)", hostcfg.UpdaterHost),
-				).Value(&updater),
-				huh.NewSelect[string]().Title("nEVR channel").Description("The release nEVR's manifest names for the channel, or one version.").Options(chOpts...).Value(&channel),
+				huh.NewSelect[string]().Title("Echo-RS channel").Description("stable: the newest full release. beta: the newest of any kind. Or one version.").Options(chOpts...).Value(&channel),
 				huh.NewConfirm().Title("Update automatically?").Description("Needs the background service (More → Discord alerts and the background service).").Value(&auto),
 			).Title("Runtime updates"),
 			huh.NewGroup(
@@ -447,28 +369,19 @@ func (m *model) updateRuntime(msg tea.Msg) (tea.Model, tea.Cmd) {
 				app.Cfg.Updates.Runtime = "auto"
 			}
 			return m.run("Saving the runtime settings", func(ctx context.Context, say func(string)) error {
-				if channel == "pinned" && updater == hostcfg.UpdaterNevr {
-					say("one version: evr-docker updates (nEVR would update itself away from it)")
-					updater = hostcfg.UpdaterHost
-				}
 				var err error
 				if channel == "pinned" {
 					if _, gerr := app.Store().Get(pinned); gerr != nil {
 						say("downloading and verifying " + pinned)
 					}
-					// switched now, as the launcher's picker does; the pin
-					// hands updating to evr-docker
 					err = app.StayOn(ctx, pinned)
 				} else {
-					err = app.SetRuntimePolicy(ctx, updater, channel, "")
+					err = app.SetRuntimePolicy(channel, "")
 				}
 				if err != nil {
 					return err
 				}
-				say("nevr-runtime: " + app.RuntimePolicyText(m.chVersions))
-				if note := app.SelfUpdateNote(m.chVersions); note != "" {
-					say("note: " + note)
-				}
+				say("Echo-RS: " + app.RuntimePolicyText(m.chVersions))
 				return app.ApplyRuntime(ctx, say)
 			}, func() tea.Cmd { m.screen = scrRuntime; return m.loadRuntimes() })
 		})
@@ -482,9 +395,9 @@ func (m *model) updateRuntime(msg tea.Msg) (tea.Model, tea.Cmd) {
 // makes it current, pins the policy to it and applies the servers.
 func (m *model) stayOn(tag string, rollback bool) tea.Cmd {
 	app := m.app
-	title := "Staying on nevr-runtime " + tag
+	title := "Staying on Echo-RS " + tag
 	if rollback {
-		title = "Rolling back to nevr-runtime " + tag
+		title = "Rolling back to Echo-RS " + tag
 	}
 	return m.run(title, func(ctx context.Context, say func(string)) error {
 		if _, err := app.Store().Get(tag); err != nil {
@@ -493,14 +406,14 @@ func (m *model) stayOn(tag string, rollback bool) tea.Cmd {
 		if err := app.StayOn(ctx, tag); err != nil {
 			return err
 		}
-		say("now current: servers switch to it at their next match boundary")
+		say("now current: servers switch to it once nobody plays on them")
 		say("they stay on it until you pick a channel again (c)")
 		return app.ApplyRuntime(ctx, say)
 	}, func() tea.Cmd { m.screen = scrRuntime; return m.loadRuntimes() })
 }
 
 // versionOptions are the version picker's choices: tags newest first,
-// labelled with the nEVR channels that name them and whether one is current.
+// labelled with the channels that name them and whether one is current.
 // pinned stays a choice when the list doesn't have it (GitHub unreachable).
 func versionOptions(tags []string, channels map[string]string, current, pinned string) []huh.Option[string] {
 	if pinned != "" && !slices.Contains(tags, pinned) {
@@ -508,7 +421,7 @@ func versionOptions(tags []string, channels map[string]string, current, pinned s
 	}
 	var opts []huh.Option[string]
 	for _, t := range tags {
-		opts = append(opts, huh.NewOption(nevr.PickLabel(t, channels, current), t))
+		opts = append(opts, huh.NewOption(echors.PickLabel(t, channels, current), t))
 	}
 	return opts
 }
@@ -527,11 +440,8 @@ func (m *model) renderRuntime() string {
 	if m.runtimes == nil {
 		body = m.spin.View() + " checking GitHub …"
 	}
-	if note := m.app.SelfUpdateNote(m.chVersions); note != "" {
-		policy += "\n" + note
-	}
-	return m.header() + "  " + ui.Bold.Render("nevr-runtime") + "\n\n" + body + "\n\n" + ui.Subtle.Render(policy) + "\n" +
-		ui.Subtle.Render("Servers pick up a new current version at their next match boundary, so no match is cut short.") + "\n" +
+	return m.header() + "  " + ui.Bold.Render("Echo-RS") + "\n\n" + body + "\n\n" + ui.Subtle.Render(policy) + "\n" +
+		ui.Subtle.Render("Servers pick up a new current version once nobody plays on them, so no match is cut short.") + "\n" +
 		m.footer(ui.K("enter", "stay on this version"), ui.K("b", "roll back and stay"), ui.K("x", "delete"), ui.K("m", "allow a failed one again"), ui.K("u", "check for updates"), ui.K("c", "update settings"), ui.K("esc", "back"))
 }
 
@@ -545,17 +455,10 @@ func (m *model) openAccount() tea.Cmd {
 func (m *model) loadAccount() tea.Cmd {
 	app := m.app
 	return func() tea.Msg {
-		info := &accountInfo{}
-		if !app.HasAccount() {
-			info.err = core.ErrNoAccount
-			return accountMsg(info)
-		}
 		ctx, cancel := context.WithTimeout(m.ctx, 20*time.Second)
 		defer cancel()
-		info.session, info.err = app.Login(ctx)
-		if info.err == nil {
-			info.servers, _ = app.Auth().MyServers(ctx, info.session)
-		}
+		info := &accountInfo{}
+		info.servers, info.err = app.SignIns(ctx)
 		return accountMsg(info)
 	}
 }
@@ -571,133 +474,73 @@ func (m *model) updateAccount(msg tea.Msg) (tea.Model, tea.Cmd) {
 		return m, m.loadServers()
 	case "r":
 		return m, m.openAccount()
-	case "p":
-		return m, m.passwordForm()
-	case "c":
-		if m.app != nil && m.app.Secrets[config.EnvPassword] != "" {
-			return m, m.useSignInCode()
-		}
-	case "l":
-		if core.DeviceLinkEnabled() {
-			return m, m.linkDevice()
-		}
+	case "o":
+		return m, m.signOutForm()
 	}
 	return m, nil
 }
 
-// passwordNote says where the server password comes from.
-const passwordNote = "Optional: the host account's Discord ID and the server password you set for hosting\nwith the EchoVRCE bot. Without one, each server shows its own sign-in code (nevr-runtime 6.9.0+)."
-
-// useSignInCode drops the password and recreates the servers.
-func (m *model) useSignInCode() tea.Cmd {
+// signOutForm picks a server whose sign-in is forgotten.
+func (m *model) signOutForm() tea.Cmd {
 	app := m.app
-	return m.run("Switching to the console sign-in code", func(ctx context.Context, say func(string)) error {
-		return app.UseSignInCode(ctx, say)
-	}, func() tea.Cmd { return m.openAccount() })
-}
-
-// linkDevice links this host at echovrce.com/device and recreates the servers with it.
-func (m *model) linkDevice() tea.Cmd {
-	app := m.app
-	cmd := m.run("Linking this host at echovrce.com/device", func(ctx context.Context, say func(string)) error {
-		say(core.ResetPasswordNote)
-		say("")
-		_, err := app.UseDeviceLink(ctx, func(url, code string, expires time.Time) {
-			say("Open " + url)
-			say("and approve the code " + code + " (valid until " + expires.Local().Format(time.TimeOnly) + ")")
-			say("waiting …")
-		}, say)
-		return err
-	}, func() tea.Cmd { return m.openAccount() })
-	m.busyCanCancel = true
-	return cmd
-}
-
-func (m *model) passwordForm() tea.Cmd {
-	app := m.app
-	discord, password := app.Secrets[config.EnvDiscordID], ""
+	var opts []huh.Option[string]
+	if m.account != nil {
+		for _, s := range m.account.servers {
+			if s.SignedIn {
+				opts = append(opts, huh.NewOption(s.Server, s.Server))
+			}
+		}
+	}
+	if len(opts) == 0 {
+		m.setFlash("no server is signed in", false)
+		return nil
+	}
+	name, sure := opts[0].Value, false
 	f := huh.NewForm(huh.NewGroup(
-		huh.NewNote().Title("Password sign-in").Description(passwordNote),
-		huh.NewInput().Title("Discord user ID").Description("Discord → Settings → Advanced → Developer mode, then copy your ID.").Value(&discord).Validate(digits),
-		huh.NewInput().Title("Server password").Description("The password you set for hosting with the EchoVRCE bot.").EchoMode(huh.EchoModePassword).Value(&password).Validate(notEmpty("the password")),
-	).Title("EchoVRCE account"))
+		huh.NewSelect[string]().Title("Sign out which server?").Description("It asks for a new approval. Players on it are disconnected.").Options(opts...).Value(&name),
+		huh.NewConfirm().Title("Sign it out?").Value(&sure),
+	).Title("Sign out"))
 	return m.showForm(f, scrAccount, func() tea.Cmd {
-		return m.run("Signing in", func(ctx context.Context, say func(string)) error {
-			_, err := app.UsePassword(ctx, discord, password, say)
-			return err
+		if !sure {
+			return nil
+		}
+		return m.run("Signing out "+name, func(ctx context.Context, say func(string)) error {
+			if err := app.SignOut(ctx, name); err != nil {
+				return err
+			}
+			say("its new link shows here and on the dashboard in a moment")
+			return nil
 		}, func() tea.Cmd { return m.openAccount() })
 	})
 }
 
 func (m *model) renderAccount() string {
-	linkOn := core.DeviceLinkEnabled()
 	var b strings.Builder
-	b.WriteString(m.header() + "  " + ui.Bold.Render("account") + "\n\n")
-	a := m.account
-	switch {
+	b.WriteString(m.header() + "  " + ui.Bold.Render("sign-ins") + "\n\n")
+	switch a := m.account; {
 	case a == nil:
-		b.WriteString(m.spin.View() + " signing in …\n")
-	case errors.Is(a.err, core.ErrSignInByCode):
-		b.WriteString("No password stored: " + m.wrap(core.SignInCodeNote, 0) + ".\n\n")
-		waiting := 0
-		for _, s := range m.servers {
-			if st := s.Status; st != nil && st.State == status.StateAwaitingApproval {
-				fmt.Fprintf(&b, "  %s waits: %s\n", s.Instance.Name, st.SignInURL)
-				waiting++
-			}
-		}
-		if waiting > 0 {
-			b.WriteString("\n")
-		}
-		b.WriteString("Press " + ui.KeyStyle.Render("p") + " to sign in with your Discord ID and server password instead.\n")
-		if linkOn {
-			b.WriteString("Or press " + ui.KeyStyle.Render("l") + " to link this host at echovrce.com/device (old, nevr-runtime 5.x only).\n")
-		}
-	case errors.Is(a.err, core.ErrNoAccount):
-		b.WriteString(ui.Warning.Render("Not signed in yet: the servers cannot register with EchoVRCE.") + "\n\n")
-		b.WriteString("Press " + ui.KeyStyle.Render("p") + " to sign in with your Discord ID and server password.\n")
-		b.WriteString(ui.Subtle.Render(m.wrap(passwordNote, 0)) + "\n")
-		if linkOn {
-			b.WriteString("\nOr press " + ui.KeyStyle.Render("l") + " to link this host at echovrce.com/device (nevr-runtime 5.x only).\n")
-			b.WriteString(ui.Subtle.Render(m.wrap(core.ResetPasswordNote, 0)) + "\n")
-		}
+		b.WriteString(m.spin.View() + " reading …\n")
 	case a.err != nil:
-		b.WriteString(ui.Error.Render(m.wrap(a.err.Error(), 0)) + "\n\n")
-		if linkOn {
-			b.WriteString(ui.Subtle.Render("Press p to use a password, or l to link this host again.") + "\n")
-		} else {
-			b.WriteString(ui.Subtle.Render("Press p to sign in with your Discord ID and server password.") + "\n")
-		}
+		b.WriteString(ui.Error.Render(m.wrap(a.err.Error(), 0)) + "\n")
+	case len(a.servers) == 0:
+		b.WriteString("No servers yet.\n")
 	default:
-		method := "device link"
-		if m.app.Secrets[config.EnvPassword] != "" {
-			method = "password"
-		}
-		fmt.Fprintf(&b, "Signed in as %s  %s\n\n", ui.Bold.Render(a.session.Username), ui.Subtle.Render(fmt.Sprintf("Discord ID %s, %s", m.app.Secrets[config.EnvDiscordID], method)))
-		guilds := a.session.HostGuilds()
-		if !a.session.MembershipsKnown {
-			b.WriteString(ui.Subtle.Render("Signed in with the device link; "+a.session.HostSummary()+".") + "\n")
-		} else if len(guilds) == 0 {
-			b.WriteString(ui.Warning.Render("No guild gives this account the server host role: servers register but get no matches.") + "\n")
-		} else {
-			fmt.Fprintf(&b, "Can host for %d guild(s):\n", len(guilds))
-			for _, g := range guilds {
-				b.WriteString("  " + g + "\n")
+		for _, s := range a.servers {
+			fmt.Fprintf(&b, "  %-16s ", s.Server)
+			switch {
+			case s.SignedIn && s.Username != "":
+				b.WriteString(ui.Success.Render("signed in as "+s.Username) + "\n")
+			case s.SignedIn:
+				b.WriteString(ui.Success.Render("signed in") + "\n")
+			case s.URL != "":
+				b.WriteString(ui.Warning.Render("approve it at ") + s.URL + "\n")
+			default:
+				b.WriteString(ui.Subtle.Render("not signed in; start it to get its link") + "\n")
 			}
 		}
-		fmt.Fprintf(&b, "\nThe backend lists %d registered server(s) for this account:\n", len(a.servers))
-		for _, s := range a.servers {
-			fmt.Fprintf(&b, "  %s  %-12s %-11s players %d\n", s.CreatedAt.Local().Format(time.DateTime), s.Region, s.LobbyType, s.Players)
-		}
 	}
-	keys := []ui.Key{ui.K("p", "password sign-in")}
-	if m.app != nil && m.app.Secrets[config.EnvPassword] != "" {
-		keys = append(keys, ui.K("c", "console code instead"))
-	}
-	if linkOn {
-		keys = append(keys, ui.K("l", "link this host"))
-	}
-	b.WriteString(m.footer(append(keys, ui.K("r", "refresh"), ui.K("esc", "back"))...))
+	b.WriteString("\n" + ui.Subtle.Render(m.wrap("How it works: "+core.SignInNote+".", 0)) + "\n")
+	b.WriteString(m.footer(ui.K("o", "sign a server out"), ui.K("r", "refresh"), ui.K("esc", "back")))
 	return b.String()
 }
 
@@ -725,19 +568,11 @@ func (m *model) renderDoctor() string {
 		}
 		body = ui.Checks(cs)
 	}
-	return m.header() + "  " + ui.Bold.Render("doctor") + "\n\n" + body + "\n" + m.footer(ui.K("r", "run again"), ui.K("g", "install game"), ui.K("u", "runtime"), ui.K("c", "account"), ui.K("esc", "back"))
+	return m.header() + "  " + ui.Bold.Render("doctor") + "\n\n" + body + "\n" + m.footer(ui.K("r", "run again"), ui.K("u", "Echo-RS"), ui.K("c", "sign-ins"), ui.K("esc", "back"))
 }
 
 // doctorKeys replace the CLI fixes of some checks with what to press here.
 var doctorKeys = map[string]string{
-	"game":    "press g to install the game files",
 	"runtime": "press u and install a version",
-	"account": "press c to sign in",
-}
-
-func (m *model) installGameTask() tea.Cmd {
-	app := m.app
-	return m.run("Installing the game files", func(ctx context.Context, say func(string)) error {
-		return installGame(ctx, app, say)
-	}, nil)
+	"account": "press c for the links to approve",
 }

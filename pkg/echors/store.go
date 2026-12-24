@@ -1,4 +1,4 @@
-package nevr
+package echors
 
 import (
 	"archive/zip"
@@ -17,10 +17,9 @@ import (
 	"time"
 )
 
-// Store is a directory of installed runtimes: <dir>/<tag>/BugSplat64.dll (and,
-// from RootLayoutMin on, <dir>/<tag>/nevr-runtime.dll), plus the symlinks
-// "current" and "previous". Instances resolve "current" each time
-// they start, so switching it rolls out at match boundaries.
+// Store is a directory of installed servers: <dir>/<tag>/echo-rust-server, plus
+// the symlinks "current" and "previous". A server follows "current": once it
+// changed, it restarts on it as soon as it hosts nobody.
 type Store struct {
 	Dir  string
 	HTTP *http.Client
@@ -29,35 +28,32 @@ type Store struct {
 const (
 	CurrentLink  = "current"
 	PreviousLink = "previous"
-	DLLName      = "BugSplat64.dll"
-	RuntimeName  = "nevr-runtime.dll" // the signed runtime of the two-file layout (game.RuntimeName); it goes into the nEVR root
-	sumsName     = "SHA256SUMS"
+	// BinaryName is the server in a release's zip and in the store.
+	BinaryName   = "echo-rust-server"
 	manifestName = "manifest.json"
 )
 
-// Installed describes one installed runtime.
+// Installed describes one installed release.
 type Installed struct {
-	Tag       string `json:"tag"`
-	ZipSHA256 string `json:"zip_sha256"`
-	DLLSHA256 string `json:"dll_sha256"`
-	// RuntimeSHA256 is set for a two-file release (nevr-runtime.dll beside the host).
-	RuntimeSHA256 string    `json:"runtime_sha256,omitempty"`
-	Published     time.Time `json:"published"`
-	InstalledAt   time.Time `json:"installed_at"`
-	Bad           string    `json:"bad,omitempty"` // set when a rollout failed with this tag
+	Tag         string    `json:"tag"`
+	ZipSHA256   string    `json:"zip_sha256"`
+	BinSHA256   string    `json:"bin_sha256"`
+	Published   time.Time `json:"published"`
+	InstalledAt time.Time `json:"installed_at"`
+	Bad         string    `json:"bad,omitempty"` // set when a rollout failed with this tag
 }
 
-// files extracted from the server zip, by base name.
-var wanted = map[string]bool{DLLName: true, RuntimeName: true, "echovr_server.exe": true, "README.md": true, "INSTALL.md": true, "README.txt": true}
+// files taken from the zip, by base name.
+var wanted = map[string]bool{BinaryName: true, "LICENSE": true, "LICENSE-APACHE": true, "NOTICE": true}
 
 // Install downloads rel, checks it against GitHub's digest and unpacks it. It is
 // a no-op if the tag is already installed with the same checksum.
 func (s Store) Install(ctx context.Context, rel Release) (Installed, error) {
 	if rel.Blocked != "" {
-		return Installed{}, fmt.Errorf("nevr-runtime %s is not installable: %s", rel.Tag, rel.Blocked)
+		return Installed{}, fmt.Errorf("Echo-RS %s is not installable: %s", rel.Tag, rel.Blocked)
 	}
 	if rel.Asset.SHA256 == "" {
-		return Installed{}, fmt.Errorf("nevr-runtime %s has no checksum", rel.Tag)
+		return Installed{}, fmt.Errorf("Echo-RS %s has no checksum", rel.Tag)
 	}
 	if cur, err := s.Get(rel.Tag); err == nil && cur.ZipSHA256 == rel.Asset.SHA256 {
 		return cur, nil
@@ -87,7 +83,7 @@ func (s Store) Install(ctx context.Context, rel Release) (Installed, error) {
 	if err != nil {
 		return Installed{}, err
 	}
-	inst := Installed{Tag: rel.Tag, ZipSHA256: sum, DLLSHA256: sums[DLLName], RuntimeSHA256: sums[RuntimeName], Published: rel.Published, InstalledAt: time.Now().UTC()}
+	inst := Installed{Tag: rel.Tag, ZipSHA256: sum, BinSHA256: sums[BinaryName], Published: rel.Published, InstalledAt: time.Now().UTC()}
 	b, _ := json.MarshalIndent(inst, "", "  ")
 	if err := os.WriteFile(filepath.Join(stage, manifestName), b, 0o644); err != nil {
 		return Installed{}, err
@@ -135,8 +131,7 @@ func (s Store) download(ctx context.Context, url string, w io.Writer) (string, e
 }
 
 // unpack extracts the wanted files of the zip into dst and returns their
-// SHA-256 by name. When the zip carries SHA256SUMS, every extracted file it
-// lists must match it.
+// SHA-256 by name.
 func unpack(zipPath, dst string) (map[string]string, error) {
 	zr, err := zip.OpenReader(zipPath)
 	if err != nil {
@@ -144,75 +139,45 @@ func unpack(zipPath, dst string) (map[string]string, error) {
 	}
 	defer zr.Close()
 	sums := map[string]string{}
-	var listed map[string]string
 	for _, f := range zr.File {
 		name := filepath.Base(f.Name)
-		if f.FileInfo().IsDir() {
-			continue
-		}
-		if name == sumsName {
-			if listed, err = readSums(f); err != nil {
-				return nil, err
-			}
-			continue
-		}
-		if !wanted[name] {
+		if f.FileInfo().IsDir() || !wanted[name] {
 			continue
 		}
 		rc, err := f.Open()
 		if err != nil {
 			return nil, err
 		}
-		out, err := os.OpenFile(filepath.Join(dst, name), os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o644)
+		mode := os.FileMode(0o644)
+		if name == BinaryName {
+			mode = 0o755
+		}
+		out, err := os.OpenFile(filepath.Join(dst, name), os.O_CREATE|os.O_WRONLY|os.O_TRUNC, mode)
 		if err != nil {
 			rc.Close()
 			return nil, err
 		}
 		h := sha256.New()
-		_, err = io.Copy(io.MultiWriter(out, h), io.LimitReader(rc, 256<<20))
+		_, err = io.Copy(io.MultiWriter(out, h), io.LimitReader(rc, 512<<20))
 		rc.Close()
 		if cerr := out.Close(); err == nil {
 			err = cerr
+		}
+		if err == nil {
+			err = os.Chmod(filepath.Join(dst, name), mode) // whatever the umask
 		}
 		if err != nil {
 			return nil, err
 		}
 		sums[name] = hex.EncodeToString(h.Sum(nil))
 	}
-	if sums[DLLName] == "" {
-		return nil, fmt.Errorf("%s does not contain %s", filepath.Base(zipPath), DLLName)
-	}
-	for name, got := range sums {
-		if want, ok := listed[name]; ok && want != got {
-			return nil, fmt.Errorf("%s in %s does not match its SHA256SUMS line: got %s, listed %s", name, filepath.Base(zipPath), got, want)
-		}
+	if sums[BinaryName] == "" {
+		return nil, fmt.Errorf("%s does not contain %s", filepath.Base(zipPath), BinaryName)
 	}
 	return sums, nil
 }
 
-// readSums parses a sha256sum-style file ("<hex>  <name>" per line).
-func readSums(f *zip.File) (map[string]string, error) {
-	rc, err := f.Open()
-	if err != nil {
-		return nil, err
-	}
-	defer rc.Close()
-	b, err := io.ReadAll(io.LimitReader(rc, 1<<20))
-	if err != nil {
-		return nil, err
-	}
-	out := map[string]string{}
-	for _, line := range strings.Split(string(b), "\n") {
-		fields := strings.Fields(line)
-		if len(fields) != 2 {
-			continue
-		}
-		out[filepath.Base(strings.TrimPrefix(fields[1], "*"))] = strings.ToLower(fields[0])
-	}
-	return out, nil
-}
-
-// Get returns an installed runtime's manifest.
+// Get returns an installed release's manifest.
 func (s Store) Get(tag string) (Installed, error) {
 	var inst Installed
 	b, err := os.ReadFile(filepath.Join(s.Dir, tag, manifestName))
@@ -223,7 +188,7 @@ func (s Store) Get(tag string) (Installed, error) {
 	return inst, err
 }
 
-// List returns installed runtimes, newest version first.
+// List returns installed releases, newest version first.
 func (s Store) List() ([]Installed, error) {
 	entries, err := os.ReadDir(s.Dir)
 	if err != nil {
@@ -270,10 +235,10 @@ func (s Store) link(name string) string {
 func (s Store) Use(tag string) error {
 	inst, err := s.Get(tag)
 	if err != nil {
-		return fmt.Errorf("nevr-runtime %s is not installed", tag)
+		return fmt.Errorf("Echo-RS %s is not installed", tag)
 	}
 	if inst.Bad != "" {
-		return fmt.Errorf("nevr-runtime %s is marked bad: %s (use Unmark to allow it again)", tag, inst.Bad)
+		return fmt.Errorf("Echo-RS %s is marked bad: %s (use Unmark to allow it again)", tag, inst.Bad)
 	}
 	if cur := s.Current(); cur != "" && cur != tag {
 		if err := s.setLink(PreviousLink, cur); err != nil {
@@ -287,7 +252,7 @@ func (s Store) Use(tag string) error {
 func (s Store) Rollback() (string, error) {
 	prev := s.Previous()
 	if prev == "" {
-		return "", errors.New("no previous runtime to roll back to")
+		return "", errors.New("no previous version to roll back to")
 	}
 	cur := s.Current()
 	if err := s.setLink(CurrentLink, prev); err != nil {
@@ -315,13 +280,13 @@ func (s Store) MarkBad(tag, why string) error {
 // Unmark clears MarkBad.
 func (s Store) Unmark(tag string) error { return s.MarkBad(tag, "") }
 
-// Remove deletes an installed runtime that is neither current nor previous.
+// Remove deletes an installed release that is neither current nor previous.
 func (s Store) Remove(tag string) error {
 	if tag == s.Current() || tag == s.Previous() {
-		return fmt.Errorf("nevr-runtime %s is in use (current or previous)", tag)
+		return fmt.Errorf("Echo-RS %s is in use (current or previous)", tag)
 	}
 	if _, err := s.Get(tag); err != nil {
-		return fmt.Errorf("nevr-runtime %s is not installed", tag)
+		return fmt.Errorf("Echo-RS %s is not installed", tag)
 	}
 	return os.RemoveAll(filepath.Join(s.Dir, tag))
 }

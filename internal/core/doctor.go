@@ -13,9 +13,8 @@ import (
 	"syscall"
 	"time"
 
-	"github.com/marshmallow-mia/Echo-VR-Server-on-Docker/v2/internal/hostcfg"
-	"github.com/marshmallow-mia/Echo-VR-Server-on-Docker/v2/pkg/nevr"
-	"github.com/marshmallow-mia/Echo-VR-Server-on-Docker/v2/pkg/nevr/auth"
+	"github.com/marshmallow-mia/Echo-VR-Server-on-Docker/v3/internal/hostcfg"
+	"github.com/marshmallow-mia/Echo-VR-Server-on-Docker/v3/pkg/echors"
 )
 
 // Level of a check result.
@@ -48,7 +47,7 @@ func Doctor(ctx context.Context, a *App) []Check {
 	if os.Geteuid() == 0 {
 		out = append(out, check("user", OK, "running as root", ""))
 	} else {
-		out = append(out, check("user", Warn, "not running as root", "run evr-docker with sudo so it can manage /srv/echovr and Docker"))
+		out = append(out, check("user", Warn, "not running as root", "run evr-docker with sudo so it can manage "+hostcfg.DefaultDataDir+" and Docker"))
 	}
 	if v, err := exec.Command("systemd-detect-virt").Output(); err == nil {
 		virt := strings.TrimSpace(string(v))
@@ -64,21 +63,13 @@ func Doctor(ctx context.Context, a *App) []Check {
 	} else {
 		out = append(out, check("docker", OK, "Docker "+dc, ""))
 	}
-	if _, err := exec.LookPath("rsync"); err != nil {
-		out = append(out, check("rsync", Warn, "rsync is not installed", "apt install rsync (needed to download the game)"))
-	}
 	if a == nil {
 		return append(out, check("config", Fail, hostcfg.ErrNotInitialized.Error(), "evr-docker init"))
 	}
 	cfg := a.Cfg
 	out = append(out, diskCheck(cfg.DataDir))
-	if info, err := a.Games(nil).Current(); err != nil {
-		out = append(out, check("game", Fail, "game files: "+err.Error(), "evr-docker game install"))
-	} else {
-		out = append(out, check("game", OK, "build "+info.Build.Version+" at "+info.Dir, ""))
-	}
 	if cur := a.Store().Current(); cur == "" {
-		out = append(out, check("runtime", Fail, "no nevr-runtime selected", "evr-docker runtime install"))
+		out = append(out, check("runtime", Fail, "no Echo-RS version installed", "evr-docker runtime install"))
 	} else {
 		out = append(out, a.runtimeCheck(ctx, cur))
 	}
@@ -124,8 +115,8 @@ func diskCheck(dir string) Check {
 	}
 	free := float64(fs.Bavail) * float64(fs.Bsize) / (1 << 30)
 	detail := fmt.Sprintf("%.0f GB free at %s", free, p)
-	if free < 8 {
-		return check("disk", Warn, detail, "the game needs about 5 GB plus about 300 MB per server")
+	if free < 2 {
+		return check("disk", Warn, detail, "the image and the Echo-RS versions need about 1 GB")
 	}
 	return check("disk", OK, detail, "")
 }
@@ -138,28 +129,25 @@ func parentDir(p string) string {
 	return p[:i]
 }
 
+// accountCheck says which servers still wait for their sign-in.
 func (a *App) accountCheck(ctx context.Context) Check {
-	if m := a.Secrets.Missing(); len(m) > 0 {
-		return check("account", Fail, fmt.Sprintf("%v not set", m), "evr-docker account set (Discord ID and server password)")
+	list, err := a.SignIns(ctx)
+	if err != nil {
+		return check("account", Warn, "cannot read the servers' sign-ins: "+err.Error(), "")
 	}
-	if a.SignsInByCode() {
-		return check("account", OK, "no password: "+SignInCodeNote, "")
+	var open []string
+	for _, s := range list {
+		if !s.SignedIn {
+			open = append(open, s.Server)
+		}
 	}
-	ctx, cancel := context.WithTimeout(ctx, 15*time.Second)
-	defer cancel()
-	s, err := a.Login(ctx)
 	switch {
-	case errors.Is(err, auth.ErrBadCredentials):
-		return check("account", Fail, err.Error(), "evr-docker account set")
-	case err != nil:
-		return check("account", Warn, "cannot reach the backend: "+err.Error(), "")
-	case !s.MembershipsKnown:
-		return check("account", OK, s.Username+" signed in with the device link ("+s.HostSummary()+")", "")
-	case len(s.HostGuilds()) == 0:
-		return check("account", Warn, s.Username+" signed in, but has the server host role in no guild", "ask a guild admin for the ServerHost role, or servers get no matches")
-	default:
-		return check("account", OK, fmt.Sprintf("%s can host for %d guild(s)", s.Username, len(s.HostGuilds())), "")
+	case len(list) == 0:
+		return check("account", OK, SignInNote, "")
+	case len(open) > 0:
+		return check("account", Warn, "not signed in: "+strings.Join(open, ", "), "evr-docker account status shows each server's link to approve")
 	}
+	return check("account", OK, fmt.Sprintf("%d server(s) signed in", len(list)), "")
 }
 
 // portChecks makes sure ports of instances that are not running are free.
@@ -264,19 +252,17 @@ func virtualIface(name string) bool {
 	return false
 }
 
-// runtimeCheck reports the current runtime, who updates it, and servers that
-// run another version than current: with nEVR updating itself that is its
-// own update; with evr-docker updating, the runtime's own update undid one
-// (an image from before evr-docker turned it off).
+// runtimeCheck reports the current Echo-RS version and servers that run
+// another one than current.
 func (a *App) runtimeCheck(ctx context.Context, cur string) Check {
-	msg := "nevr-runtime " + cur + "; " + a.RuntimePolicyText(nil)
+	msg := "Echo-RS " + cur + "; " + a.RuntimePolicyText(nil)
 	var other []string
 	if servers, err := a.Servers(ctx); err == nil {
 		for _, s := range servers {
-			if s.Status == nil || s.Status.RuntimeVersion == "" || a.Cfg.Effective(s.Instance).Runtime != "current" {
+			if s.Status == nil || s.Status.RuntimeVersion == "" || a.Cfg.Effective(s.Instance).Runtime != echors.CurrentLink {
 				continue
 			}
-			if v := strings.TrimPrefix(s.Status.RuntimeVersion, "v"); v != strings.TrimPrefix(cur, "v") {
+			if v := s.Status.RuntimeVersion; !echors.SameRelease(v, cur) {
 				other = append(other, s.Instance.Name+" runs "+v)
 			}
 		}
@@ -284,9 +270,5 @@ func (a *App) runtimeCheck(ctx context.Context, cur string) Check {
 	if len(other) == 0 {
 		return check("runtime", OK, msg, "")
 	}
-	msg += " (" + strings.Join(other, ", ") + ")"
-	if a.Cfg.Runtime.Updater == hostcfg.UpdaterNevr && nevr.UpdateConfigurable(cur) {
-		return check("runtime", OK, msg+": nEVR updated itself", "")
-	}
-	return check("runtime", Warn, msg, "evr-docker server apply (recreates them with nEVR's own update off)")
+	return check("runtime", Warn, msg+" ("+strings.Join(other, ", ")+")", "they switch once nobody plays on them; evr-docker server restart NAME does it now")
 }

@@ -12,9 +12,9 @@ import (
 	tea "charm.land/bubbletea/v2"
 	"charm.land/huh/v2"
 
-	"github.com/marshmallow-mia/Echo-VR-Server-on-Docker/v2/internal/agent"
-	ui "github.com/marshmallow-mia/Echo-VR-Server-on-Docker/v2/pkg/tui"
-	"github.com/marshmallow-mia/Echo-VR-Server-on-Docker/v2/pkg/updates"
+	"github.com/marshmallow-mia/Echo-VR-Server-on-Docker/v3/internal/agent"
+	ui "github.com/marshmallow-mia/Echo-VR-Server-on-Docker/v3/pkg/tui"
+	"github.com/marshmallow-mia/Echo-VR-Server-on-Docker/v3/pkg/updates"
 )
 
 type (
@@ -134,8 +134,7 @@ func (m *model) applyForm(msg versionsMsg) tea.Cmd {
 	}
 	what := map[string]string{
 		"self":    "evr-docker is replaced (checksum-verified, the old one kept as .prev) and restarts; servers move to the new image after their current match.",
-		"game":    "Missing or changed files are fetched from the mirror and verified; servers use them from their next restart.",
-		"runtime": "The release nEVR's channel names (Runtime versions → c) is tried on one idle server first; only if it registers do the others switch, at their next match boundary.",
+		"runtime": "The newest Echo-RS release of the channel (Echo-RS versions → c) is tried on one idle server first; only if it registers do the others switch, once nobody plays on them.",
 	}[c.Name()]
 	group = append(group, huh.NewConfirm().Title("Install now?").Description(what).Value(&ok))
 	f := huh.NewForm(huh.NewGroup(group...).Title("Update"))
@@ -185,8 +184,7 @@ func (m *model) updateSettingsForm() tea.Cmd {
 	f := huh.NewForm(
 		huh.NewGroup(
 			mode("evr-docker itself", "", &u.Self),
-			mode("Game files", "Repairs missing or changed files from the mirror.", &u.Game),
-			mode("nevr-runtime", "The release of the nEVR channel; tried on one idle server first, then rolled out at match boundaries.", &u.Runtime),
+			mode("Echo-RS", "The newest release of its channel; tried on one idle server first, then on the others once nobody plays on them.", &u.Runtime),
 		).Title("How should each part be updated?"),
 		huh.NewGroup(
 			huh.NewInput().Title("Check every … hours").Value(&hours).Validate(intRange(1, 168)),

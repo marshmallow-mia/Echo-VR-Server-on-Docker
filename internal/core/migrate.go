@@ -2,10 +2,8 @@ package core
 
 import (
 	"context"
-	"encoding/json"
 	"errors"
 	"fmt"
-	"net/url"
 	"os"
 	"path/filepath"
 	"sort"
@@ -13,10 +11,9 @@ import (
 	"strings"
 	"time"
 
-	"github.com/marshmallow-mia/Echo-VR-Server-on-Docker/v2/internal/docker"
-	"github.com/marshmallow-mia/Echo-VR-Server-on-Docker/v2/internal/hostcfg"
-	"github.com/marshmallow-mia/Echo-VR-Server-on-Docker/v2/pkg/game"
-	"github.com/marshmallow-mia/Echo-VR-Server-on-Docker/v2/pkg/nevr/config"
+	"github.com/marshmallow-mia/Echo-VR-Server-on-Docker/v3/internal/docker"
+	"github.com/marshmallow-mia/Echo-VR-Server-on-Docker/v3/internal/hostcfg"
+	"github.com/marshmallow-mia/Echo-VR-Server-on-Docker/v3/pkg/legacy"
 )
 
 // LegacyImage is the image name the v1 run.sh built.
@@ -26,12 +23,6 @@ const LegacyImage = "ready-at-dawn-echo-arena"
 type Legacy struct {
 	Containers []LegacyContainer
 	GameDir    string
-	GameOK     bool
-	GameErr    string
-	DiscordID  string
-	Password   string `json:"-"`
-	HTTPKey    string `json:"-"`
-	HasHTTPKey bool
 	CronFile   string
 	CronLines  []string
 	// RepoDir is the v1 checkout with run.sh and scripts/ ("" if not found).
@@ -94,7 +85,7 @@ type LegacyContainer struct {
 // Found reports whether anything from v1 exists.
 func (l Legacy) Found() bool { return len(l.Containers) > 0 || l.GameDir != "" }
 
-// DetectLegacy looks for v1 containers, their game directory, credentials and cron jobs.
+// DetectLegacy looks for v1 containers, their game directory and cron jobs.
 // gameDir may point at the old game tree when no container is left.
 func DetectLegacy(ctx context.Context, gameDir string) (Legacy, error) {
 	var l Legacy
@@ -133,13 +124,7 @@ func DetectLegacy(ctx context.Context, gameDir string) (Legacy, error) {
 	sort.Slice(l.Containers, func(i, j int) bool { return l.Containers[i].Port < l.Containers[j].Port })
 	if gameDir != "" {
 		l.GameDir = gameDir
-		if _, err := game.Verify(gameDir); err != nil {
-			l.GameErr = err.Error()
-		} else {
-			l.GameOK = true
-		}
-		l.readCredentials(gameDir)
-		l.LogsSize = game.DirSize(filepath.Join(gameDir, "logs"))
+		l.LogsSize = legacy.DirSize(filepath.Join(gameDir, "logs"))
 		if parent := filepath.Dir(gameDir); l.RepoDir == "" && isFile(filepath.Join(parent, "run.sh")) {
 			l.RepoDir = parent
 		}
@@ -160,62 +145,20 @@ func DetectLegacy(ctx context.Context, gameDir string) (Legacy, error) {
 	return l, nil
 }
 
-// readCredentials takes the account from config.yaml (nevr 4.x) or the
-// serverdb/login URLs in config.json (EchoRelay era).
-func (l *Legacy) readCredentials(gameDir string) {
-	if b, err := os.ReadFile(filepath.Join(gameDir, "_local", "config.yaml")); err == nil {
-		if c, err := config.Parse(b); err == nil {
-			l.DiscordID, l.Password, l.HTTPKey = c.Identity.DiscordID, c.Auth.Password, c.Auth.HTTPKey
-		}
-	}
-	if l.DiscordID == "" || l.Password == "" {
-		var cj map[string]any
-		if b, err := os.ReadFile(filepath.Join(gameDir, "_local", "config.json")); err == nil && json.Unmarshal(b, &cj) == nil {
-			for _, k := range []string{"serverdb_host", "loginservice_host"} {
-				s, _ := cj[k].(string)
-				u, err := url.Parse(s)
-				if err != nil {
-					continue
-				}
-				q := u.Query()
-				if id := q.Get("discordid"); id != "" && l.DiscordID == "" {
-					l.DiscordID = id
-				}
-				if pw := q.Get("password"); pw != "" && l.Password == "" {
-					l.Password = pw
-				}
-			}
-		}
-	}
-	l.HasHTTPKey = l.HTTPKey != ""
-}
-
-// Migrate replaces a v1 installation with new evr-docker servers: same
-// account, the old game files (hard-linked, not copied, when on the same
-// disk), one new server per old container on the same port. Old containers
+// Migrate replaces a v1 installation with new evr-docker servers, one per
+// old container on the same port. Each new server signs in by its own link. Old containers
 // are stopped and removed and the old update cron job is commented out.
 // Once the new servers run, opts decides what happens to the old logs,
 // scripts, image and game folder.
-func Migrate(ctx context.Context, dir string, l Legacy, httpKey, image, dataDir, project string, opts MigrateOptions, say func(string, string)) (*App, error) {
-	if !l.GameOK {
-		return nil, fmt.Errorf("no usable v1 game directory: %s", l.GameErr)
+func Migrate(ctx context.Context, dir string, l Legacy, image, dataDir, project string, opts MigrateOptions, say func(string, string)) (*App, error) {
+	if len(l.Containers) == 0 {
+		return nil, errors.New("no v1 server found to move")
 	}
 	if err := opts.Validate(); err != nil {
 		return nil, err
 	}
-	if httpKey == "" {
-		httpKey = l.HTTPKey
-	}
 	var an Answers
-	an.Account.DiscordID, an.Account.Password, an.Account.HTTPKey = l.DiscordID, l.Password, httpKey
-	an.Game.Source, an.Game.Path = "dir", l.GameDir
 	an.Image, an.PublicIP, an.DataDir, an.Project = image, "auto", dataDir, project
-	if dataDir == "" {
-		dataDir = hostcfg.DefaultDataDir
-	}
-	if _, err := (game.Installer{Dir: filepath.Join(dataDir, "game")}).Current(); err == nil {
-		an.Game.Source = "skip" // a verified build is already installed there
-	}
 	// Stop the old servers first so their ports are free.
 	d, err := docker.New()
 	if err != nil {
@@ -269,7 +212,7 @@ func (l Legacy) Removable() []Removal {
 		for _, img := range l.Images {
 			size += img.Size
 		}
-		out = append(out, Removal{RemoveImage, "the old Docker image " + LegacyImage + " (" + game.Size(size) + ")"})
+		out = append(out, Removal{RemoveImage, "the old Docker image " + LegacyImage + " (" + legacy.Size(size) + ")"})
 	}
 	if l.GameDir != "" {
 		out = append(out, Removal{RemoveGame, "the old game folder " + l.GameDir})
@@ -282,8 +225,8 @@ func cleanupLegacy(ctx context.Context, l Legacy, dataDir string, opts MigrateOp
 	if l.GameDir != "" {
 		switch opts.Logs {
 		case "", LogsMove:
-			dst := filepath.Join(dataDir, game.V1LogsDir)
-			n, err := game.MoveLogs(l.GameDir, dst)
+			dst := filepath.Join(dataDir, legacy.V1LogsDir)
+			n, err := legacy.MoveLogs(l.GameDir, dst)
 			if err != nil {
 				return fmt.Errorf("moving the old logs: %w", err)
 			}
@@ -320,7 +263,7 @@ func cleanupLegacy(ctx context.Context, l Legacy, dataDir string, opts MigrateOp
 		say("deleted the old game folder " + l.GameDir)
 	}
 	if remove[RemoveScripts] && l.RepoDir != "" {
-		if err := game.RemoveEntries(l.RepoDir, v1RepoEntries); err != nil {
+		if err := legacy.RemoveEntries(l.RepoDir, v1RepoEntries); err != nil {
 			return fmt.Errorf("deleting the old scripts: %w", err)
 		}
 		say("deleted the old scripts in " + l.RepoDir)

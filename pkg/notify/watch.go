@@ -6,7 +6,7 @@ import (
 	"sync"
 	"time"
 
-	"github.com/marshmallow-mia/Echo-VR-Server-on-Docker/v2/pkg/status"
+	"github.com/marshmallow-mia/Echo-VR-Server-on-Docker/v3/pkg/status"
 )
 
 // Observation is one server as an agent sees it on a poll.

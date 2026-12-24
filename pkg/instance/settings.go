@@ -9,15 +9,19 @@ import (
 	"strings"
 )
 
+// Frames a second a server runs: Echo-RS takes 10 to 240.
+const (
+	DefaultTickRate = 120
+	MaxTickRate     = 240
+)
+
 // Settings configure one game server. Zero values mean "use the default".
 type Settings struct {
 	Regions         []string `yaml:"regions,omitempty,flow" json:"regions,omitempty"`
 	Guilds          []string `yaml:"guilds,omitempty,flow" json:"guilds,omitempty"`
 	TickRate        int      `yaml:"tick_rate,omitempty" json:"tick_rate,omitempty"`
-	EmptyTTL        int      `yaml:"empty_ttl,omitempty" json:"empty_ttl,omitempty"`
-	PublisherLock   string   `yaml:"publisher_lock,omitempty" json:"publisher_lock,omitempty"`
-	Runtime         string   `yaml:"runtime,omitempty" json:"runtime,omitempty"` // tag or "current"
-	SocketURI       string   `yaml:"socket_uri,omitempty" json:"socket_uri,omitempty"`
+	AllocateOnly    bool     `yaml:"allocate_only,omitempty" json:"allocate_only,omitempty"` // out of public matchmaking
+	Runtime         string   `yaml:"runtime,omitempty" json:"runtime,omitempty"`             // Echo-RS tag or "current"
 	ServerDBURI     string   `yaml:"serverdb_uri,omitempty" json:"serverdb_uri,omitempty"`
 	HTTPURI         string   `yaml:"http_uri,omitempty" json:"http_uri,omitempty"`
 	RegisterTimeout int      `yaml:"register_timeout,omitempty" json:"register_timeout,omitempty"`
@@ -33,13 +37,11 @@ func (s Settings) Merge(over Settings) Settings {
 		s.Guilds = over.Guilds
 	}
 	setInt(&s.TickRate, over.TickRate)
-	setInt(&s.EmptyTTL, over.EmptyTTL)
 	setInt(&s.RegisterTimeout, over.RegisterTimeout)
-	setStr(&s.PublisherLock, over.PublisherLock)
 	setStr(&s.Runtime, over.Runtime)
-	setStr(&s.SocketURI, over.SocketURI)
 	setStr(&s.ServerDBURI, over.ServerDBURI)
 	setStr(&s.HTTPURI, over.HTTPURI)
+	s.AllocateOnly = s.AllocateOnly || over.AllocateOnly
 	s.LogAll = s.LogAll || over.LogAll
 	return s
 }
@@ -58,14 +60,11 @@ func ValidName(name string) error {
 
 // Validate checks the values the supervisor would reject.
 func (s Settings) Validate() error {
-	if s.TickRate != 0 && (s.TickRate < 10 || s.TickRate > 1000) {
-		return fmt.Errorf("tick rate must be 10-1000, got %d", s.TickRate)
-	}
-	if s.EmptyTTL < 0 || s.EmptyTTL > 86400 {
-		return fmt.Errorf("empty server TTL must be 0-86400 seconds, got %d", s.EmptyTTL)
+	if s.TickRate != 0 && (s.TickRate < 10 || s.TickRate > MaxTickRate) {
+		return fmt.Errorf("tick rate must be 10-%d, got %d", MaxTickRate, s.TickRate)
 	}
 	if s.Runtime != "" && !tagRe.MatchString(s.Runtime) {
-		return fmt.Errorf("runtime must be \"current\" or a tag like v5.4.2, got %q", s.Runtime)
+		return fmt.Errorf("version must be \"current\" or an Echo-RS release like v0.8.4, got %q", s.Runtime)
 	}
 	for _, l := range [][]string{s.Regions, s.Guilds} {
 		for _, v := range l {
@@ -86,21 +85,19 @@ func (s Settings) Env() []string {
 			env = append(env, k+"="+v)
 		}
 	}
-	add("NEVR_REGIONS", strings.Join(s.Regions, ","))
-	add("NEVR_GUILDS", strings.Join(s.Guilds, ","))
+	add("EVR_REGIONS", strings.Join(s.Regions, ","))
+	add("EVR_GUILDS", strings.Join(s.Guilds, ","))
 	if s.TickRate != 0 {
-		add("NEVR_TICK_RATE", strconv.Itoa(s.TickRate))
+		add("EVR_TICK_RATE", strconv.Itoa(s.TickRate))
 	}
-	if s.EmptyTTL != 0 {
-		add("NEVR_EMPTY_TTL", strconv.Itoa(s.EmptyTTL))
-	}
-	add("NEVR_PUBLISHER_LOCK", s.PublisherLock)
-	add("NEVR_VERSION", s.Runtime)
-	add("NEVR_SOCKET_URI", s.SocketURI)
-	add("NEVR_SERVERDB_URI", s.ServerDBURI)
-	add("NEVR_HTTP_URI", s.HTTPURI)
+	add("EVR_VERSION", s.Runtime)
+	add("EVR_SERVERDB_URI", s.ServerDBURI)
+	add("EVR_HTTP_URI", s.HTTPURI)
 	if s.RegisterTimeout != 0 {
 		add("EVR_REGISTER_TIMEOUT", strconv.Itoa(s.RegisterTimeout))
+	}
+	if s.AllocateOnly {
+		add("EVR_ALLOCATE_ONLY", "1")
 	}
 	if s.LogAll {
 		add("EVR_LOG", "all")

@@ -1,5 +1,5 @@
 // Package updates checks and applies updates of every part of an Echo VR
-// host (the tool itself, the game files, nevr-runtime, and on panel hosts the
+// host (the tool itself, Echo-RS, and on panel hosts the
 // panel and Wings) under one set of user settings: per part off, notify or
 // auto, an optional time window for automatic installs, and a check interval.
 package updates
@@ -50,7 +50,7 @@ type Status struct {
 type Component interface {
 	// Name is the stable key used in settings and records, e.g. "runtime".
 	Name() string
-	// Title is shown to people, e.g. "nevr-runtime".
+	// Title is shown to people, e.g. "Echo-RS".
 	Title() string
 	Check(ctx context.Context) (Status, error)
 	// Versions lists what Apply accepts, newest first (may be nil).
