@@ -124,7 +124,12 @@ func TestRegistersAndSwitchesVersion(t *testing.T) {
 	if st := s.Status(); st.PublicIP != "192.0.2.7" || st.RuntimeVersion != "v0.8.4" || st.Account != "host" {
 		t.Errorf("%+v", st)
 	}
-	if o := out.String(); !strings.Contains(o, ReadyMarker) || !strings.Contains(o, "hello") || strings.Contains(o, "DEBUG") {
+	// The console follows the status, a moment later.
+	eventually(t, "the console's lines", out, func() bool {
+		o := out.String()
+		return strings.Contains(o, ReadyMarker) && strings.Contains(o, "hello")
+	})
+	if o := out.String(); strings.Contains(o, "DEBUG") {
 		t.Errorf("console:\n%s", o)
 	}
 	install(t, store, "v0.8.5")
@@ -152,9 +157,10 @@ func TestFollowsTheMatch(t *testing.T) {
 		os.WriteFile(filepath.Join(home, "status-src"), []byte(src), 0o644)
 	})
 	eventually(t, "in a match", out, func() bool { return s.Status().State == status.StateInSession })
-	if m, err := match.ReadMatch(home); err != nil || !m.Active || m.Blue == nil || m.Blue.Points != 4 {
-		t.Errorf("match %+v %v", m, err)
-	}
+	eventually(t, "the match in match.json", out, func() bool {
+		m, err := match.ReadMatch(home)
+		return err == nil && m.Active && m.Blue != nil && m.Blue.Points == 4
+	})
 	os.WriteFile(filepath.Join(home, "echo-rs-status.json"), []byte(`{"servers":[{"port":6792}]}`), 0o644)
 	eventually(t, "the match over", out, func() bool {
 		m, err := match.ReadMatch(home)
