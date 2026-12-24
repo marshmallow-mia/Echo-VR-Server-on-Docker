@@ -14,6 +14,7 @@ import (
 	"github.com/marshmallow-mia/Echo-VR-Server-on-Docker/v3/internal/core"
 	"github.com/marshmallow-mia/Echo-VR-Server-on-Docker/v3/internal/hostcfg"
 	"github.com/marshmallow-mia/Echo-VR-Server-on-Docker/v3/pkg/instance"
+	"github.com/marshmallow-mia/Echo-VR-Server-on-Docker/v3/pkg/status"
 )
 
 // settingsFlags binds instance settings to flags; only changed flags apply.
@@ -68,14 +69,14 @@ func serverCmd(g *globals) *cobra.Command {
 				return err
 			}
 			type row struct {
-				Name, State, Runtime, PublicIP, Session, Drift string
-				Port, Restarts, Sessions                       int
+				Name, State, Runtime, PublicIP, Session, Drift, Error string
+				Port, Restarts, Sessions                              int
 			}
 			var rows []row
 			for _, s := range servers {
 				r := row{Name: s.Instance.Name, Port: s.Instance.Port, State: s.State(), Drift: s.Drift}
 				if s.Status != nil {
-					r.Runtime, r.Session = s.Status.RuntimeVersion, s.Status.Session
+					r.Runtime, r.Session, r.Error = s.Status.RuntimeVersion, s.Status.Session, s.Status.LastError
 					if s.Status.PublicIP != "" {
 						r.PublicIP = fmt.Sprintf("%s:%d", s.Status.PublicIP, s.Status.Port)
 					}
@@ -93,6 +94,8 @@ func serverCmd(g *globals) *cobra.Command {
 					note := r.Drift
 					if note != "" {
 						note = "needs apply: " + note
+					} else if r.State == string(status.StateFailed) || r.State == string(status.StateBackoff) {
+						note = r.Error
 					}
 					t = append(t, []string{r.Name, strconv.Itoa(r.Port), r.State, r.Runtime, r.PublicIP, strconv.Itoa(r.Sessions), strconv.Itoa(r.Restarts), note})
 				}

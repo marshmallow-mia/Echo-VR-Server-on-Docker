@@ -271,6 +271,9 @@ func postUpdateCmd(g *globals) *cobra.Command {
 			}
 			g.say("moving the servers to %s (each after its current match)", a.Cfg.Image)
 			_, err = a.Apply(cmd.Context(), false, func(s string) { g.say("%s", s) })
+			if len(a.Cfg.Instances) > 0 && !a.Secrets.Account().Complete() { // 2.x could sign in by a link
+				g.say("The servers can't register yet: they need your Discord ID and EchoVRCE password now. Enter them with: evr-docker account set --discord-id <your ID>")
+			}
 			return err
 		},
 	}
