@@ -16,14 +16,13 @@ import (
 	"charm.land/huh/v2"
 	"charm.land/lipgloss/v2"
 
-	"github.com/marshmallow-mia/Echo-VR-Server-on-Docker/v2/internal/core"
-	"github.com/marshmallow-mia/Echo-VR-Server-on-Docker/v2/internal/hostcfg"
-	"github.com/marshmallow-mia/Echo-VR-Server-on-Docker/v2/pkg/match"
-	"github.com/marshmallow-mia/Echo-VR-Server-on-Docker/v2/pkg/nevr/auth"
-	"github.com/marshmallow-mia/Echo-VR-Server-on-Docker/v2/pkg/status"
-	"github.com/marshmallow-mia/Echo-VR-Server-on-Docker/v2/pkg/supervisor"
-	ui "github.com/marshmallow-mia/Echo-VR-Server-on-Docker/v2/pkg/tui"
-	"github.com/marshmallow-mia/Echo-VR-Server-on-Docker/v2/pkg/updates"
+	"github.com/marshmallow-mia/Echo-VR-Server-on-Docker/v3/internal/core"
+	"github.com/marshmallow-mia/Echo-VR-Server-on-Docker/v3/internal/hostcfg"
+	"github.com/marshmallow-mia/Echo-VR-Server-on-Docker/v3/pkg/match"
+	"github.com/marshmallow-mia/Echo-VR-Server-on-Docker/v3/pkg/status"
+	"github.com/marshmallow-mia/Echo-VR-Server-on-Docker/v3/pkg/supervisor"
+	ui "github.com/marshmallow-mia/Echo-VR-Server-on-Docker/v3/pkg/tui"
+	"github.com/marshmallow-mia/Echo-VR-Server-on-Docker/v3/pkg/updates"
 )
 
 // Run starts the TUI. Without a configuration it opens the setup wizard.
@@ -77,14 +76,7 @@ type model struct {
 	busyDone  bool
 	busyErr   error
 	afterBusy func() tea.Cmd
-	// busyRetry is offered with l when a device link failed.
-	busyRetry func() tea.Cmd
-	// busyCancel stops the task on esc when busyCanCancel is set.
-	busyCancel    context.CancelFunc
-	busyCanCancel bool
-	// wizardRetry runs the setup again with the same answers.
-	wizardRetry func() tea.Cmd
-	spin        spinner.Model
+	spin      spinner.Model
 
 	infoTitle, infoText string
 
@@ -94,7 +86,7 @@ type model struct {
 	reexec      bool
 
 	runtimes []core.RuntimeInfo
-	// channels and chVersions are nEVR's channels as the runtime screen last read them.
+	// channels and chVersions are Echo-RS's channels as the runtime screen last read them.
 	channels   []string
 	chVersions map[string]string
 	rtTable    table.Model
@@ -109,8 +101,7 @@ type model struct {
 }
 
 type accountInfo struct {
-	session auth.Session
-	servers []auth.Server
+	servers []core.SignIn
 	err     error
 }
 
@@ -154,7 +145,7 @@ func tableStyles() table.Styles {
 func serverColumns(width int) []table.Column {
 	note := max(width-90, 12)
 	return []table.Column{
-		{Title: "NAME", Width: 12}, {Title: "PORT", Width: 6}, {Title: "STATE", Width: 12}, {Title: "RUNTIME", Width: 8},
+		{Title: "NAME", Width: 12}, {Title: "PORT", Width: 6}, {Title: "STATE", Width: 12}, {Title: "ECHO-RS", Width: 8},
 		{Title: "REGISTERED AS", Width: 21}, {Title: "MATCHES", Width: 7}, {Title: "RESTARTS", Width: 8}, {Title: "NOTE", Width: note},
 	}
 }
@@ -171,7 +162,7 @@ type (
 	runtimesMsg struct {
 		list     []core.RuntimeInfo
 		err      error
-		channels []string          // nEVR's channels, stable first
+		channels []string          // stable first
 		versions map[string]string // channel → version
 	}
 	checksMsg  []core.Check
@@ -210,9 +201,7 @@ func (m *model) setFlash(text string, bad bool) { m.flash, m.flashBad = text, ba
 // run executes a long task on the busy screen, showing its progress lines.
 func (m *model) run(title string, task func(ctx context.Context, say func(string)) error, after func() tea.Cmd) tea.Cmd {
 	m.screen, m.busyTitle, m.busyLines, m.busyDone, m.busyErr, m.afterBusy = scrBusy, title, nil, false, nil, after
-	m.busyRetry, m.busyCanCancel = nil, false
 	ctx, cancel := context.WithCancel(m.ctx)
-	m.busyCancel = cancel
 	ch := make(chan tea.Msg, 64)
 	go func() {
 		defer cancel()
@@ -286,13 +275,6 @@ func (m *model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		return m, nil
 	case busyDoneMsg:
 		m.busyDone, m.busyErr = true, msg.err
-		if errors.Is(msg.err, core.ErrDeviceLink) {
-			if m.app != nil {
-				m.busyRetry = m.linkDevice
-			} else {
-				m.busyRetry = m.wizardRetry
-			}
-		}
 		return m, nil
 	case legacyMsg:
 		return m, m.migrateForm(msg)
@@ -353,13 +335,6 @@ func (m *model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		return m.updateForm(msg)
 	case scrBusy:
 		k, ok := msg.(tea.KeyPressMsg)
-		if ok && !m.busyDone && k.String() == "esc" && m.busyCanCancel {
-			m.busyCancel()
-			return m, nil
-		}
-		if ok && m.busyDone && m.busyErr != nil && m.busyRetry != nil && k.String() == "l" {
-			return m, m.busyRetry()
-		}
 		if ok && m.busyDone && (k.String() == "enter" || k.String() == "esc" || k.String() == "q") {
 			m.screen = scrDashboard
 			if m.afterBusy != nil && m.busyErr == nil {
@@ -398,8 +373,6 @@ func (m *model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			case "r":
 				m.checks = nil
 				return m, m.loadChecks()
-			case "g":
-				return m, m.installGameTask()
 			case "u":
 				m.screen = scrRuntime
 				return m, m.loadRuntimes()
@@ -488,7 +461,7 @@ func (m *model) updateDashboard(msg tea.Msg) (tea.Model, tea.Cmd) {
 		}
 	case "r":
 		if hasSel {
-			return m, m.quick(name+": game restarting", func(ctx context.Context) error { return app.Restart(ctx, name, true) })
+			return m, m.quick(name+": restarting", func(ctx context.Context) error { return app.Restart(ctx, name, true) })
 		}
 	case "R":
 		if hasSel {
@@ -496,35 +469,7 @@ func (m *model) updateDashboard(msg tea.Msg) (tea.Model, tea.Cmd) {
 				return m.quick(name+" restarted", func(ctx context.Context) error { return app.Restart(ctx, name, false) })
 			})
 		}
-	case "t":
-		if hasSel {
-			on, _, err := app.SessionAPI(context.Background(), name)
-			if err != nil {
-				m.setFlash(err.Error(), true)
-				return m, nil
-			}
-			word := map[bool]string{true: "on", false: "off"}[!on]
-			return m, m.quick(name+": match stats "+word+" (an idle game restarts now, one in a match after it)", func(ctx context.Context) error {
-				return app.SetSessionAPI(ctx, name, !on)
-			})
-		}
-	case "T":
-		if hasSel {
-			on, _, err := app.Telemetry(context.Background(), name)
-			if err != nil {
-				m.setFlash(err.Error(), true)
-				return m, nil
-			}
-			word := map[bool]string{true: "on", false: "off"}[!on]
-			return m, m.quick(name+": telemetry "+word+" (an idle game restarts now, one in a match after it)", func(ctx context.Context) error {
-				return app.SetTelemetry(ctx, name, !on)
-			})
-		}
 	case "a":
-		if !app.HasAccount() {
-			m.setFlash(signInFirst(), true)
-			return m, m.openAccount()
-		}
 		return m, m.addForm()
 	case "m":
 		return m, m.menu()
@@ -567,8 +512,6 @@ func (m *model) updateDashboard(msg tea.Msg) (tea.Model, tea.Cmd) {
 	case "D":
 		m.screen, m.checks = scrDoctor, nil
 		return m, m.loadChecks()
-	case "g":
-		return m, m.installGameTask()
 	}
 	var cmd tea.Cmd
 	m.table, cmd = m.table.Update(msg)
@@ -611,10 +554,10 @@ func (m *model) View() tea.View {
 func (m *model) header() string {
 	title := ui.Title.Render("evr-docker")
 	if m.app == nil {
-		return title + "  " + ui.Subtle.Render("Echo VR servers with nevr-runtime")
+		return title + "  " + ui.Subtle.Render("Echo VR servers with Echo-RS")
 	}
 	cfg := m.app.Cfg
-	parts := []string{fmt.Sprintf("%d server(s)", len(cfg.Instances)), "runtime " + orDash(m.app.Store().Current())}
+	parts := []string{fmt.Sprintf("%d server(s)", len(cfg.Instances)), "Echo-RS " + orDash(m.app.Store().Current())}
 	if cfg.PublicIP != "" {
 		parts = append(parts, cfg.PublicIP)
 	}
@@ -679,46 +622,29 @@ func (m *model) render() string {
 	detail += m.matchDetail()
 	detail += m.approvalDetail()
 	detail += m.updatesNotice()
-	if !m.app.HasAccount() {
-		detail += "\n" + ui.Warning.Render("The servers have no EchoVRCE sign-in yet: press ") + ui.KeyStyle.Render("c") + ui.Warning.Render(" to sign in.")
-	}
 	return m.header() + "\n\n" + body + detail + "\n" + m.footer(
-		ui.K("enter", "logs"), ui.K("s", "start"), ui.K("x", "stop"), ui.K("r/R", "restart"), ui.K("t", "stats API"), ui.K("T", "telemetry"),
+		ui.K("enter", "logs"), ui.K("s", "start"), ui.K("x", "stop"), ui.K("r/R", "restart"),
 		ui.K("a", "add"), ui.K("e", "edit"), ui.K("d", "delete"), ui.K("A", "apply"),
-		ui.K("u", "runtime"), ui.K("U", "updates"), ui.K("c", "account"), ui.K("m", "more"), ui.K("q", "quit"))
+		ui.K("u", "Echo-RS"), ui.K("U", "updates"), ui.K("c", "sign-ins"), ui.K("m", "more"), ui.K("q", "quit"))
 }
 
-// matchDetail describes the selected server's match and its stats switch.
+// matchDetail describes the selected server's match.
 func (m *model) matchDetail() string {
 	s, ok := m.selected()
 	if !ok || m.app == nil {
 		return ""
 	}
-	name := s.Instance.Name
-	api := "on"
-	if !match.LoadSettings(m.app.Cfg.InstanceDir(name)).APIOn() {
-		api = "off"
+	mt, ok := m.app.Match(s.Instance.Name)
+	line := ""
+	switch {
+	case ok && mt.Active && s.Running():
+		line = "match: " + match.Line(mt)
+	case ok && !mt.EndedAt.IsZero():
+		line = "last match " + mt.EndedAt.Local().Format("15:04") + ": " + match.Line(mt)
+	default:
+		return ""
 	}
-	if st := s.Status; st != nil && s.Running() && st.SessionAPI != "" && st.SessionAPI != api {
-		api += " (game: " + st.SessionAPI + " until its next start)"
-	}
-	line := "stats API " + api
-	tele := "off"
-	if match.LoadSettings(m.app.Cfg.InstanceDir(name)).TelemetryOn() {
-		tele = "on"
-	}
-	if st := s.Status; st != nil && s.Running() && st.Telemetry != "" && st.Telemetry != tele {
-		tele += " (game: " + st.Telemetry + " until its next start)"
-	}
-	line += " · telemetry " + tele
-	if mt, ok := m.app.Match(name); ok {
-		if mt.Active {
-			line = "match: " + match.Line(mt) + " · " + line
-		} else if !mt.EndedAt.IsZero() {
-			line = "last match " + mt.EndedAt.Local().Format("15:04") + ": " + match.Line(mt) + " · " + line
-		}
-	}
-	return "\n" + ui.Subtle.Render(ui.Truncate(name+" "+line, m.width-2))
+	return "\n" + ui.Subtle.Render(ui.Truncate(s.Instance.Name+" "+line, m.width-2))
 }
 
 // approvalDetail names the servers that wait for their sign-in code.
@@ -765,12 +691,8 @@ func (m *model) renderBusy() string {
 		b.WriteString("\n" + ui.Error.Render(m.wrap(m.busyErr.Error(), 0)) + "\n")
 	}
 	switch {
-	case m.busyDone && m.busyErr != nil && m.busyRetry != nil:
-		b.WriteString("\n" + ui.HelpBar(ui.K("l", "link again"), ui.K("enter", "continue")))
 	case m.busyDone:
 		b.WriteString("\n" + ui.HelpBar(ui.K("enter", "continue")))
-	case m.busyCanCancel:
-		b.WriteString("\n" + ui.HelpBar(ui.K("esc", "cancel")))
 	}
 	return b.String()
 }
@@ -789,12 +711,4 @@ func orDash(s string) string {
 		return "-"
 	}
 	return s
-}
-
-// signInFirst is the flash for an action that needs a sign-in.
-func signInFirst() string {
-	if core.DeviceLinkEnabled() {
-		return "Sign in first: p uses your Discord ID and server password, l links this host (nevr-runtime 5.x only)."
-	}
-	return "Sign in first: p signs in with your Discord ID and server password."
 }

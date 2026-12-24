@@ -6,44 +6,33 @@ import (
 	"io"
 	"os"
 	"os/exec"
-	"strconv"
 	"strings"
-	"time"
 
 	"github.com/spf13/cobra"
-	"golang.org/x/term"
 	"gopkg.in/yaml.v3"
 
-	"github.com/marshmallow-mia/Echo-VR-Server-on-Docker/v2/internal/core"
-	"github.com/marshmallow-mia/Echo-VR-Server-on-Docker/v2/internal/hostcfg"
-	"github.com/marshmallow-mia/Echo-VR-Server-on-Docker/v2/pkg/game"
-	"github.com/marshmallow-mia/Echo-VR-Server-on-Docker/v2/pkg/nevr/config"
+	"github.com/marshmallow-mia/Echo-VR-Server-on-Docker/v3/internal/core"
+	"github.com/marshmallow-mia/Echo-VR-Server-on-Docker/v3/internal/hostcfg"
 )
 
 func initCmd(g *globals) *cobra.Command {
-	var answersFile, discordID, httpKey, gameSource, gamePath, regions, guilds string
+	var answersFile, regions, guilds string
 	var an core.Answers
-	var passwordStdin bool
 	cmd := &cobra.Command{
 		Use:   "init",
-		Short: "Set up evr-docker: account, game files, runtime and servers",
+		Short: "Set up evr-docker: Echo-RS and servers",
 		Long: `Sets up everything in one go. Without flags in a terminal, the TUI wizard opens.
-For unattended installs pass --answers FILE (secrets may be ${ENV} references) or flags.
+For unattended installs pass --answers FILE (values may be ${ENV} references) or flags.
 
-Without a password each server prints a sign-in code on its console the first
-time it starts (nevr-runtime v6.9.0 and later): approve it at
-echovrce.com/device with the host account, and the server keeps the sign-in.
-evr-docker server logs NAME shows the code. To sign in with the host account's
-Discord ID and server password instead, pass --discord-id and --password-stdin.
+Each server prints a link the first time it starts: open it and approve the
+server with your EchoVRCE host account. The server keeps the sign-in.
+evr-docker account status shows the links.
 
 Example:
   evr-docker init --servers 2 --start
-  echo "$PASSWORD" | evr-docker init --discord-id 1234 --password-stdin --servers 2 --start`,
+  evr-docker init --servers 4 --regions eu-west --guilds 1234`,
 		RunE: func(cmd *cobra.Command, _ []string) error {
 			n := cmd.Flags().NFlag()
-			if cmd.Flags().Changed("device-link") {
-				n-- // the switch alone still opens the wizard
-			}
 			if answersFile == "" && n == 0 && TUI != nil && isTerminal() {
 				return TUI(cmd.Context(), g.configDir)
 			}
@@ -54,26 +43,6 @@ Example:
 				}
 			}
 			fl := cmd.Flags()
-			if fl.Changed("discord-id") {
-				an.Account.DiscordID = discordID
-			}
-			an.Account.DeviceLink = an.Account.DeviceLink || core.DeviceLinkEnabled()
-			if fl.Changed("http-key") {
-				an.Account.HTTPKey = httpKey
-			}
-			if passwordStdin {
-				p, err := readSecret("EchoVRCE server password: ")
-				if err != nil {
-					return err
-				}
-				an.Account.Password = p
-			}
-			if fl.Changed("game") {
-				an.Game.Source = gameSource
-			}
-			if fl.Changed("game-path") {
-				an.Game.Path = gamePath
-			}
 			if fl.Changed("regions") {
 				an.Regions = splitList(regions)
 			}
@@ -96,10 +65,8 @@ Example:
 	}
 	f := cmd.Flags()
 	f.StringVar(&answersFile, "answers", "", "YAML answers file for an unattended setup")
-	f.StringVar(&discordID, "discord-id", "", "your Discord user ID (the EchoVRCE host account)")
-	f.BoolVar(&passwordStdin, "password-stdin", false, "read the server password from stdin")
-	f.StringVar(&httpKey, "http-key", "", "EchoVRCE backend HTTP key (default: the public key nevr-runtime embeds)")
-	f.StringVar(&an.DataDir, "data-dir", "", "where game files and server data go (default /srv/echovr)")
+	f.StringVar(&an.HTTPKey, "http-key", "", "EchoVRCE backend HTTP key (default: the public key)")
+	f.StringVar(&an.DataDir, "data-dir", "", "where Echo-RS versions and server data go (default /srv/echovr)")
 	f.StringVar(&an.Project, "project", "", "container name prefix (default evr; only for several setups on one host)")
 	f.StringVar(&an.Image, "image", "", "server image (default "+hostcfg.DefaultImage+")")
 	f.StringVar(&an.BindIP, "bind-ip", "", "host address to publish game ports on (default: all)")
@@ -108,12 +75,8 @@ Example:
 	f.IntVar(&an.FirstPort, "first-port", hostcfg.FirstPort, "first UDP game port")
 	f.StringVar(&regions, "regions", "", "comma-separated regions")
 	f.StringVar(&guilds, "guilds", "", "comma-separated guild IDs to host for (default: all hostable)")
-	f.StringVar(&gameSource, "game", "mirror", "game source: mirror, dir, archive or skip")
-	f.StringVar(&gamePath, "game-path", "", "directory or archive for --game dir/archive")
-	f.StringVar(&an.Game.Mirror, "mirror", "", "rsync mirror (default "+game.DefaultMirror+")")
-	f.StringVar(&an.Runtime.Updater, "updater", "", "who keeps nevr-runtime current: nevr (default; it updates itself from 6.18.0 on) or evr-docker")
-	f.StringVar(&an.Runtime.Channel, "channel", "", "nEVR channel the runtime follows (stable by default, beta, ...) or pinned")
-	f.StringVar(&an.Runtime.Pinned, "pin", "", "runtime tag when --channel pinned (evr-docker updates then)")
+	f.StringVar(&an.Runtime.Channel, "channel", "", "Echo-RS channel to follow: stable (default), beta or pinned")
+	f.StringVar(&an.Runtime.Pinned, "pin", "", "Echo-RS version when --channel pinned")
 	f.BoolVar(&initStart, "start", true, "start the servers at the end")
 	return cmd
 }
@@ -130,7 +93,7 @@ func isTerminal() bool {
 
 func doctorCmd(g *globals) *cobra.Command {
 	return &cobra.Command{
-		Use: "doctor", Short: "Check the host, account, game files and ports",
+		Use: "doctor", Short: "Check the host, sign-ins and ports",
 		RunE: func(cmd *cobra.Command, _ []string) error {
 			a, err := g.app()
 			if err != nil && !errors.Is(err, hostcfg.ErrNotInitialized) {
@@ -158,79 +121,13 @@ func doctorCmd(g *globals) *cobra.Command {
 	}
 }
 
-func gameCmd(g *globals) *cobra.Command {
-	cmd := &cobra.Command{Use: "game", Short: "Install and check the Echo VR game files"}
-	var fromDir, archive, mirror string
-	install := &cobra.Command{
-		Use: "install", Short: "Download the game (rsync mirror) or import it from a directory or archive",
-		RunE: func(cmd *cobra.Command, _ []string) error {
-			a, err := g.app()
-			if err != nil {
-				return err
-			}
-			last := ""
-			in := a.Games(func(p game.Progress) {
-				line := p.Step
-				if p.Percent >= 0 {
-					line += fmt.Sprintf(" %3d%%", p.Percent)
-				}
-				if p.Detail != "" {
-					line += "  " + p.Detail
-				}
-				if line != last && !g.json {
-					fmt.Fprintf(g.out, "\r\033[K%s", line)
-					last = line
-				}
-			})
-			var info game.Info
-			switch {
-			case fromDir != "":
-				info, err = in.FromDir(cmd.Context(), fromDir)
-			case archive != "":
-				info, err = in.FromArchive(cmd.Context(), archive)
-			default:
-				info, err = in.FromMirror(cmd.Context(), mirror)
-			}
-			g.say("")
-			if err != nil {
-				return err
-			}
-			return g.print(info, func(w io.Writer) { fmt.Fprintf(w, "Installed build %s at %s\n", info.Build.Version, info.Dir) })
-		},
-	}
-	install.Flags().StringVar(&fromDir, "from-dir", "", "import an existing game directory (hard-linked when possible)")
-	install.Flags().StringVar(&archive, "archive", "", "import a .zip, .7z or .tar.* archive")
-	install.Flags().StringVar(&mirror, "mirror", "", "rsync mirror (default "+game.DefaultMirror+")")
-	cmd.AddCommand(install)
-	cmd.AddCommand(&cobra.Command{
-		Use: "status", Aliases: []string{"verify"}, Short: "Verify the installed game files",
-		RunE: func(cmd *cobra.Command, _ []string) error {
-			a, err := g.app()
-			if err != nil {
-				return err
-			}
-			info, err := a.Games(nil).Current()
-			if err != nil {
-				return err
-			}
-			return g.print(info, func(w io.Writer) {
-				fmt.Fprintf(w, "Build %s at %s\necho exe sha256 %s\n", info.Build.Version, info.Dir, info.ExeSHA256)
-				if len(info.LegacyFiles) > 0 {
-					fmt.Fprintf(w, "Legacy loader files (ignored by the servers): %s\n", strings.Join(info.LegacyFiles, ", "))
-				}
-			})
-		},
-	})
-	return cmd
-}
-
 // stayOn keeps the servers on the version tag (core.App.StayOn) and gives
 // them the pinned policy.
 func stayOn(cmd *cobra.Command, g *globals, a *core.App, tag string) error {
 	if err := a.StayOn(cmd.Context(), tag); err != nil {
 		return err
 	}
-	g.say("nevr-runtime %s is now current; servers switch after their current match", tag)
+	g.say("Echo-RS %s is now current; servers switch after their current match", tag)
 	if err := applyRuntime(cmd, g, a); err != nil {
 		return err
 	}
@@ -242,15 +139,12 @@ func stayOn(cmd *cobra.Command, g *globals, a *core.App, tag string) error {
 // environment (idle ones now, the rest once their match ends; it waits).
 func applyRuntime(cmd *cobra.Command, g *globals, a *core.App) error {
 	_, chs, _ := a.Channels(cmd.Context())
-	g.say("nevr-runtime: %s", a.RuntimePolicyText(chs))
-	if note := a.SelfUpdateNote(chs); note != "" {
-		g.say("note: %s", note)
-	}
+	g.say("Echo-RS: %s", a.RuntimePolicyText(chs))
 	return a.ApplyRuntime(cmd.Context(), func(s string) { g.say("%s", s) })
 }
 
 func runtimeCmd(g *globals) *cobra.Command {
-	cmd := &cobra.Command{Use: "runtime", Short: "Manage nevr-runtime versions"}
+	cmd := &cobra.Command{Use: "runtime", Short: "Manage Echo-RS versions"}
 	cmd.AddCommand(&cobra.Command{
 		Use: "ls", Aliases: []string{"list"}, Short: "List available and installed versions",
 		RunE: func(cmd *cobra.Command, _ []string) error {
@@ -264,7 +158,7 @@ func runtimeCmd(g *globals) *cobra.Command {
 			}
 			names, chs, cerr := a.Channels(cmd.Context())
 			if cerr != nil {
-				g.say("warning: cannot read nEVR's channels: %v", cerr)
+				g.say("warning: cannot read the channels: %v", cerr)
 			}
 			return g.print(rts, func(w io.Writer) {
 				var rows [][]string
@@ -290,15 +184,12 @@ func runtimeCmd(g *globals) *cobra.Command {
 				}
 				g.table("VERSION\tPUBLISHED\tSTATE\tNOTE", rows)
 				fmt.Fprintf(w, "\nRuntime: %s; updates: %s\n", a.RuntimePolicyText(chs), a.Cfg.Updates.Runtime)
-				if note := a.SelfUpdateNote(chs); note != "" {
-					fmt.Fprintf(w, "Note: %s\n", note)
-				}
 				if len(names) > 0 {
 					var list []string
 					for _, n := range names {
 						list = append(list, n+" "+chs[n])
 					}
-					fmt.Fprintf(w, "nEVR's channels: %s\n", strings.Join(list, ", "))
+					fmt.Fprintf(w, "channels: %s\n", strings.Join(list, ", "))
 				}
 			})
 		},
@@ -319,12 +210,12 @@ func runtimeCmd(g *globals) *cobra.Command {
 			if err != nil {
 				return err
 			}
-			g.say("installed nevr-runtime %s (BugSplat64.dll sha256 %s)", inst.Tag, inst.DLLSHA256)
+			g.say("installed Echo-RS %s ", inst.Tag)
 			if use && tag != "" {
 				return stayOn(cmd, g, a, inst.Tag)
 			}
 			if use {
-				g.say("servers switch to it at their next match boundary")
+				g.say("servers switch to it once nobody plays on them")
 			}
 			return nil
 		},
@@ -332,7 +223,7 @@ func runtimeCmd(g *globals) *cobra.Command {
 	install.Flags().BoolVar(&use, "use", false, "make it the current version (with TAG: and stay on it)")
 	cmd.AddCommand(install)
 	cmd.AddCommand(&cobra.Command{
-		Use: "use TAG", Short: "Keep the servers on a version (installed if needed; they switch at their next match boundary)", Args: cobra.ExactArgs(1),
+		Use: "use TAG", Short: "Keep the servers on a version (installed if needed; they switch once nobody plays on them)", Args: cobra.ExactArgs(1),
 		RunE: func(cmd *cobra.Command, args []string) error {
 			a, err := g.app()
 			if err != nil {
@@ -357,24 +248,22 @@ func runtimeCmd(g *globals) *cobra.Command {
 	})
 	// applyPolicy saves a runtime policy and gives the servers its
 	// environment (idle ones now, the rest after their match).
-	applyPolicy := func(cmd *cobra.Command, updater, channel, pinned string) error {
+	applyPolicy := func(cmd *cobra.Command, channel string) error {
 		a, err := g.app()
 		if err != nil {
 			return err
 		}
-		if err := a.SetRuntimePolicy(cmd.Context(), updater, channel, pinned); err != nil {
+		if err := a.SetRuntimePolicy(channel, ""); err != nil {
 			return err
 		}
 		if err := applyRuntime(cmd, g, a); err != nil {
 			return err
 		}
-		if channel != "" && channel != "pinned" {
-			g.say("`evr-docker update apply runtime` moves the servers to the channel's release now (else the next update check does, by updates.runtime)")
-		}
+		g.say("`evr-docker update apply runtime` moves the servers to the channel's release now (else the next update check does, by updates.runtime)")
 		return nil
 	}
 	cmd.AddCommand(&cobra.Command{
-		Use: "channel NAME|pinned TAG", Short: "Choose the nEVR channel the runtime follows (stable, beta, ...) or pin a version",
+		Use: "channel NAME|pinned TAG", Short: "Choose the Echo-RS channel to follow (stable or beta) or pin a version",
 		Args: cobra.RangeArgs(1, 2),
 		ValidArgsFunction: func(cmd *cobra.Command, args []string, _ string) ([]string, cobra.ShellCompDirective) {
 			if len(args) > 0 {
@@ -384,28 +273,19 @@ func runtimeCmd(g *globals) *cobra.Command {
 			return append(names, "pinned"), cobra.ShellCompDirectiveNoFileComp
 		},
 		RunE: func(cmd *cobra.Command, args []string) error {
-			pinned := ""
 			if args[0] == "pinned" {
 				if len(args) != 2 {
-					return errors.New("pinned needs the version: evr-docker runtime channel pinned v6.17.0")
+					return errors.New("pinned needs the version: evr-docker runtime channel pinned v0.8.4")
 				}
-				pinned = args[1]
 				a, err := g.app()
 				if err != nil {
 					return err
 				}
-				return stayOn(cmd, g, a, pinned) // now, as `runtime use` does
+				return stayOn(cmd, g, a, args[1]) // now, as `runtime use` does
 			} else if len(args) == 2 {
 				return fmt.Errorf("only pinned takes a version")
 			}
-			return applyPolicy(cmd, "", args[0], pinned)
-		},
-	})
-	cmd.AddCommand(&cobra.Command{
-		Use: "updater nevr|evr-docker", Short: "Choose who keeps the runtime current: nEVR itself (6.18.0 on) or evr-docker",
-		Args: cobra.ExactArgs(1), ValidArgs: []string{hostcfg.UpdaterNevr, hostcfg.UpdaterHost},
-		RunE: func(cmd *cobra.Command, args []string) error {
-			return applyPolicy(cmd, args[0], "", "")
+			return applyPolicy(cmd, args[0])
 		},
 	})
 	cmd.AddCommand(&cobra.Command{
@@ -418,7 +298,7 @@ func runtimeCmd(g *globals) *cobra.Command {
 			if err := a.Store().Unmark(args[0]); err != nil {
 				return err
 			}
-			g.say("nevr-runtime %s may be used again (`evr-docker runtime use %s`)", args[0], args[0])
+			g.say("Echo-RS %s may be used again (`evr-docker runtime use %s`)", args[0], args[0])
 			return nil
 		},
 	})
@@ -436,135 +316,55 @@ func runtimeCmd(g *globals) *cobra.Command {
 }
 
 func accountCmd(g *globals) *cobra.Command {
-	cmd := &cobra.Command{Use: "account", Short: "EchoVRCE host account: password or console code, test and list registered servers"}
-	var discordID, httpKey string
-	var passwordStdin bool
-	set := &cobra.Command{
-		Use: "set", Short: "Sign in with a Discord ID and server password, and recreate the servers with it",
-		RunE: func(cmd *cobra.Command, _ []string) error {
-			a, err := g.app()
-			if err != nil {
-				return err
-			}
-			if httpKey != "" {
-				a.Secrets[config.EnvHTTPKey] = httpKey
-			}
-			if discordID == "" {
-				discordID = a.Secrets[config.EnvDiscordID]
-			}
-			if discordID == "" && term.IsTerminal(int(os.Stdin.Fd())) {
-				fmt.Fprint(os.Stderr, "Discord user ID of the EchoVRCE host account: ")
-				fmt.Scanln(&discordID)
-				discordID = strings.TrimSpace(discordID)
-			}
-			if discordID == "" {
-				return errors.New("--discord-id is required")
-			}
-			p, err := readSecret("EchoVRCE server password: ")
-			if err != nil {
-				return err
-			}
-			_, err = a.UsePassword(cmd.Context(), discordID, p, func(s string) { g.say("%s", s) })
-			return err
-		},
-	}
+	cmd := &cobra.Command{Use: "account", Short: "The servers' EchoVRCE sign-ins",
+		Long: "Each server signs in on its own: it prints a link the first time it starts,\nand keeps the sign-in once you approved it with your EchoVRCE host account."}
 	cmd.AddCommand(&cobra.Command{
-		Use: "code", Short: "Sign in by the code each server prints on its console instead of a password (nevr-runtime v6.9.0+)",
-		Long: `Removes the stored password and Discord ID and recreates the servers. Each
-server then prints a sign-in code on its console at its next start: approve it
-at echovrce.com/device with the host account (evr-docker server logs NAME shows
-it). The server keeps the sign-in, so a restart does not ask again.`,
+		Use: "status", Aliases: []string{"ls"}, Short: "Show which servers are signed in, and the links to approve",
 		RunE: func(cmd *cobra.Command, _ []string) error {
 			a, err := g.app()
 			if err != nil {
 				return err
 			}
-			return a.UseSignInCode(cmd.Context(), func(s string) { g.say("%s", s) })
-		},
-	})
-	set.Flags().StringVar(&discordID, "discord-id", "", "Discord user ID")
-	set.Flags().StringVar(&httpKey, "http-key", "", "backend HTTP key (default: the public key)")
-	set.Flags().BoolVar(&passwordStdin, "password-stdin", false, "read the password from stdin (also when stdin is not a terminal)")
-	cmd.AddCommand(set)
-
-	cmd.AddCommand(&cobra.Command{
-		Use: "test", Short: "Sign in and show which guilds the account can host for",
-		RunE: func(cmd *cobra.Command, _ []string) error {
-			a, err := g.app()
-			if err != nil {
-				return err
-			}
-			s, err := a.Login(cmd.Context())
-			if err != nil {
-				return err
-			}
-			out := map[string]any{"username": s.Username, "user_id": s.UserID, "host_guilds": s.HostGuilds()}
-			return g.print(out, func(w io.Writer) {
-				fmt.Fprintf(w, "Signed in as %s (%s)\n", s.Username, s.UserID)
-				if !s.MembershipsKnown {
-					fmt.Fprintf(w, "Signed in with the device link; %s.\n", s.HostSummary())
-					return
-				}
-				if len(s.HostGuilds()) == 0 {
-					fmt.Fprintln(w, "This account has the server host role in no guild: servers register but get no matches.")
-					return
-				}
-				fmt.Fprintln(w, "Can host for guilds:")
-				for _, gid := range s.HostGuilds() {
-					fmt.Fprintln(w, "  "+gid)
-				}
-			})
-		},
-	})
-
-	cmd.AddCommand(&cobra.Command{
-		Use: "servers", Short: "List the servers the backend has registered for this account",
-		RunE: func(cmd *cobra.Command, _ []string) error {
-			a, err := g.app()
-			if err != nil {
-				return err
-			}
-			s, err := a.Login(cmd.Context())
-			if err != nil {
-				return err
-			}
-			list, err := a.Auth().MyServers(cmd.Context(), s)
+			list, err := a.SignIns(cmd.Context())
 			if err != nil {
 				return err
 			}
 			return g.print(list, func(w io.Writer) {
 				var rows [][]string
-				for _, sv := range list {
-					rows = append(rows, []string{sv.CreatedAt.Local().Format(time.DateTime), sv.Region, sv.LobbyType, strconv.Itoa(sv.Players), sv.VersionLock})
+				for _, s := range list {
+					state := "not signed in; start it to get its link"
+					switch {
+					case s.SignedIn:
+						state = "signed in"
+						if s.Username != "" {
+							state += " as " + s.Username
+						}
+					case s.URL != "":
+						state = "approve at " + s.URL
+					}
+					rows = append(rows, []string{s.Server, state})
 				}
-				g.table("REGISTERED\tREGION\tLOBBY\tPLAYERS\tVERSION LOCK", rows)
-				fmt.Fprintf(w, "\n%d server(s) registered (the backend hides their addresses).\n", len(list))
+				g.table("SERVER\tSIGN-IN", rows)
 			})
 		},
 	})
-
 	cmd.AddCommand(&cobra.Command{
-		Use: "link", Hidden: true, Short: "Link this host at echovrce.com/device (old, nevr-runtime 5.x only; needs --device-link)",
-		Long: `Shows a code to approve at echovrce.com/device, stores the link in
-/etc/evr-docker/device.json, takes the Discord ID from the backend and gives
-every server the link (a stored password is removed).
-
-Only nevr-runtime 5.x servers use this link, so this runs only with
---device-link or EVR_DEVICE_LINK=1. From v6.9.0 on use evr-docker account code:
-each server shows its own sign-in code.`,
-		RunE: func(cmd *cobra.Command, _ []string) error {
-			if !core.DeviceLinkEnabled() {
-				return core.ErrDeviceLinkOff
-			}
+		Use: "sign-out NAME...", Short: "Forget a server's sign-in, so it asks for a new approval", Args: cobra.MinimumNArgs(1),
+		RunE: func(cmd *cobra.Command, args []string) error {
 			a, err := g.app()
 			if err != nil {
 				return err
 			}
-			g.say("%s\n", core.ResetPasswordNote)
-			_, err = a.UseDeviceLink(cmd.Context(), func(url, code string, expires time.Time) {
-				g.say("Open %s and approve the code %s (valid until %s).", url, code, expires.Local().Format(time.TimeOnly))
-			}, func(s string) { g.say("%s", s) })
-			return err
+			if !g.confirm("Sign out " + strings.Join(args, ", ") + "? Players on them are disconnected.") {
+				return errors.New("cancelled (use --yes)")
+			}
+			for _, n := range args {
+				if err := a.SignOut(cmd.Context(), n); err != nil {
+					return fmt.Errorf("%s: %w", n, err)
+				}
+				g.say("%s: signed out; `evr-docker account status` shows its new link", n)
+			}
+			return nil
 		},
 	})
 	return cmd
@@ -587,7 +387,7 @@ func configCmd(g *globals) *cobra.Command {
 				return err
 			}
 			fmt.Fprintf(g.out, "# %s\n%s", a.Cfg.Path(), b)
-			for _, k := range []string{config.EnvDiscordID, config.EnvPassword, config.EnvHTTPKey, hostcfg.SecretWebhook} {
+			for _, k := range []string{hostcfg.SecretHTTPKey, hostcfg.SecretWebhook} {
 				state := "not set"
 				if a.Secrets[k] != "" {
 					state = "set"

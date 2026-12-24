@@ -15,11 +15,10 @@ import (
 
 	"gopkg.in/yaml.v3"
 
-	"github.com/marshmallow-mia/Echo-VR-Server-on-Docker/v2/pkg/instance"
-	"github.com/marshmallow-mia/Echo-VR-Server-on-Docker/v2/pkg/nevr"
-	"github.com/marshmallow-mia/Echo-VR-Server-on-Docker/v2/pkg/nevr/config"
-	"github.com/marshmallow-mia/Echo-VR-Server-on-Docker/v2/pkg/updates"
-	"github.com/marshmallow-mia/Echo-VR-Server-on-Docker/v2/pkg/version"
+	"github.com/marshmallow-mia/Echo-VR-Server-on-Docker/v3/pkg/echors"
+	"github.com/marshmallow-mia/Echo-VR-Server-on-Docker/v3/pkg/instance"
+	"github.com/marshmallow-mia/Echo-VR-Server-on-Docker/v3/pkg/updates"
+	"github.com/marshmallow-mia/Echo-VR-Server-on-Docker/v3/pkg/version"
 )
 
 // ImageRepo is where the server image is published.
@@ -45,7 +44,13 @@ const (
 // Secret names in secrets.env.
 const (
 	SecretWebhook = "EVR_DISCORD_WEBHOOK"
+	SecretHTTPKey = "EVR_HTTP_KEY"
+	oldHTTPKey    = "NEVR_HTTP_KEY" // its name in evr-docker 2.x
 )
+
+// ConfigVersion is the format config.yaml is written in: 2 came with Echo-RS
+// (evr-docker 3).
+const ConfigVersion = 2
 
 // Config is the host configuration.
 type Config struct {
@@ -85,18 +90,10 @@ type Instance struct {
 	Resources Resources         `yaml:"resources,omitempty"`
 }
 
-// RuntimePolicy controls which nevr-runtime "current" points at, and who
-// keeps it current.
+// RuntimePolicy says which Echo-RS release "current" points at.
 type RuntimePolicy struct {
-	// Updater is UpdaterNevr (from v6.18.0 on the runtime updates itself to
-	// its channel's release; evr-docker keeps the store, and so the host DLL,
-	// on that release) or UpdaterHost (evr-docker updates it, with the
-	// canary, and turns the runtime's own update off).
-	Updater string `yaml:"updater"`
-	// Channel is one of nEVR's channels (stable, beta, ...: the release nEVR's
-	// manifest names) or "pinned" (Pinned; only with UpdaterHost: nEVR would
-	// leave a pin). Before updater existed it was "pre" (GitHub's newest),
-	// "stable" (GitHub's newest full release) or "pinned".
+	// Channel is stable (the newest full release), beta (the newest release of
+	// any kind) or "pinned" (Pinned).
 	Channel string `yaml:"channel"`
 	Pinned  string `yaml:"pinned,omitempty"`
 	// Before updates: existed; read once and moved there.
@@ -104,53 +101,40 @@ type RuntimePolicy struct {
 	CheckHours int   `yaml:"check_hours,omitempty"`
 }
 
-// Runtime updaters (RuntimePolicy.Updater).
-const (
-	UpdaterNevr = "nevr"
-	UpdaterHost = "evr-docker"
-)
-
-// SelfUpdateEnv is the container environment for RuntimePolicy: who keeps a
-// runtime current (evr-supervisor's EVR_RUNTIME_UPDATER) and the channel.
-func (r RuntimePolicy) SelfUpdateEnv() []string {
-	who := nevr.UpdaterHost
-	if r.Updater == UpdaterNevr {
-		who = nevr.UpdaterNevr
-	}
-	ch := nevr.ChannelName(r.Channel)
-	if ch == "pinned" { // a pin is evr-docker's; the channel is not used then
-		ch = nevr.DefaultChannel
-	}
-	return []string{"EVR_RUNTIME_UPDATER=" + who, "NEVR_UPDATE_CHANNEL=" + ch}
-}
-
 // UpdatePolicy says how each part is updated: off, notify or auto.
 type UpdatePolicy struct {
 	CheckHours int    `yaml:"check_hours,omitempty"` // default 6
 	Window     string `yaml:"window,omitempty"`      // "04:00-06:00": automatic installs only then
 	Self       string `yaml:"self"`                  // evr-docker itself
-	Game       string `yaml:"game"`
 	Runtime    string `yaml:"runtime"`
 }
 
 // Settings converts the policy for the updates package.
 func (u UpdatePolicy) Settings() updates.Settings {
 	return updates.Settings{CheckHours: u.CheckHours, Window: u.Window,
-		Modes: map[string]updates.Mode{"self": updates.Mode(u.Self), "game": updates.Mode(u.Game), "runtime": updates.Mode(u.Runtime)}}
+		Modes: map[string]updates.Mode{"self": updates.Mode(u.Self), "runtime": updates.Mode(u.Runtime)}}
 }
 
 // migrate moves settings from older config versions.
 func (c *Config) migrate() {
-	// A config from before updater: evr-docker kept updating, on nEVR's
-	// stable channel from now on (the old channels followed GitHub's
-	// releases, which no nEVR channel does). A pin stays.
-	if c.Runtime.Updater == "" {
-		c.Runtime.Updater = UpdaterHost
-		if c.Runtime.Channel != "pinned" {
-			c.Runtime.Channel = nevr.DefaultChannel
+	// A config of evr-docker 2.x: its channel, pins and versions were nEVR's.
+	// Servers, ports, regions and guilds stay.
+	if c.Version < ConfigVersion {
+		c.Version = ConfigVersion
+		c.Runtime.Channel, c.Runtime.Pinned = echors.DefaultChannel, ""
+		if strings.HasPrefix(c.Image, ImageRepo+":") {
+			c.Image = "" // the 2.x image runs nEVR
+		}
+		moved := func(s *instance.Settings) {
+			s.Runtime, s.TickRate = "", min(s.TickRate, instance.MaxTickRate)
+		}
+		moved(&c.Defaults)
+		c.Defaults.Runtime = echors.CurrentLink
+		for i := range c.Instances {
+			moved(&c.Instances[i].Settings)
 		}
 	}
-	c.Runtime.Channel = nevr.ChannelName(c.Runtime.Channel)
+	c.Runtime.Channel = echors.ChannelName(c.Runtime.Channel)
 	if c.Runtime.AutoUpdate != nil {
 		if c.Updates.Runtime == "" {
 			c.Updates.Runtime = string(updates.Notify)
@@ -170,7 +154,7 @@ func (c *Config) migrate() {
 	for _, f := range []struct {
 		v   *string
 		def string
-	}{{&c.Updates.Self, d.Self}, {&c.Updates.Game, d.Game}, {&c.Updates.Runtime, d.Runtime}} {
+	}{{&c.Updates.Self, d.Self}, {&c.Updates.Runtime, d.Runtime}} {
 		if *f.v == "" {
 			*f.v = f.def
 		}
@@ -190,10 +174,10 @@ type Metrics struct {
 // New returns a config with defaults.
 func New() *Config {
 	return &Config{
-		Version: 1, Project: DefaultProject, DataDir: DefaultDataDir, Image: DefaultImage, UID: DefaultUID,
-		Defaults: instance.Settings{TickRate: config.DefaultTickRate, PublisherLock: "echovrce", Runtime: "current"},
-		Runtime:  RuntimePolicy{Updater: UpdaterNevr, Channel: nevr.DefaultChannel},
-		Updates:  UpdatePolicy{CheckHours: 6, Self: "notify", Game: "notify", Runtime: "auto"},
+		Version: ConfigVersion, Project: DefaultProject, DataDir: DefaultDataDir, Image: DefaultImage, UID: DefaultUID,
+		Defaults: instance.Settings{TickRate: instance.DefaultTickRate, Runtime: echors.CurrentLink},
+		Runtime:  RuntimePolicy{Channel: echors.DefaultChannel},
+		Updates:  UpdatePolicy{CheckHours: 6, Self: "notify", Runtime: "auto"},
 		Metrics:  Metrics{Listen: "127.0.0.1:9469"},
 	}
 }
@@ -222,6 +206,7 @@ func Load(dir string) (*Config, error) {
 	c := New()
 	c.Updates = UpdatePolicy{}
 	c.Runtime = RuntimePolicy{} // what the file leaves out, migrate fills in
+	c.Version = 0
 	if err := yaml.Unmarshal(b, c); err != nil {
 		return nil, fmt.Errorf("%s: %w", p, err)
 	}
@@ -272,21 +257,15 @@ func (c *Config) Validate() error {
 	if c.BindIP != "" && net.ParseIP(c.BindIP) == nil {
 		errs = append(errs, fmt.Errorf("bind_ip %q is not an IP address", c.BindIP))
 	}
-	switch u := c.Runtime.Updater; {
-	case u != UpdaterNevr && u != UpdaterHost:
-		errs = append(errs, fmt.Errorf("runtime.updater must be %s or %s, got %q", UpdaterNevr, UpdaterHost, u))
-	case c.Runtime.Channel == "pinned" && u == UpdaterNevr:
-		errs = append(errs, fmt.Errorf("runtime.channel pinned needs runtime.updater %s (nEVR would update itself away from the pin)", UpdaterHost))
-	}
 	switch ch := c.Runtime.Channel; {
 	case ch == "pinned":
 		if c.Runtime.Pinned == "" {
 			errs = append(errs, errors.New("runtime.channel is pinned but runtime.pinned is empty"))
 		}
-	case !nevr.ChannelOK(ch):
-		errs = append(errs, fmt.Errorf("runtime.channel must be one of nEVR's channels (stable, beta, ...) or pinned, got %q", ch))
+	case !echors.ChannelOK(ch):
+		errs = append(errs, fmt.Errorf("runtime.channel must be stable, beta or pinned, got %q", ch))
 	}
-	for k, m := range map[string]string{"self": c.Updates.Self, "game": c.Updates.Game, "runtime": c.Updates.Runtime} {
+	for k, m := range map[string]string{"self": c.Updates.Self, "runtime": c.Updates.Runtime} {
 		if _, err := updates.ParseMode(m, updates.Notify); err != nil {
 			errs = append(errs, fmt.Errorf("updates.%s: %w", k, err))
 		}
@@ -364,8 +343,7 @@ func (c *Config) NextFree() (string, int) {
 }
 
 // Paths under DataDir.
-func (c *Config) GameDir() string                { return filepath.Join(c.DataDir, "game") }
-func (c *Config) NevrDir() string                { return filepath.Join(c.DataDir, "nevr") }
+func (c *Config) StoreDir() string               { return filepath.Join(c.DataDir, "echo-rs") }
 func (c *Config) InstanceDir(name string) string { return filepath.Join(c.DataDir, "instances", name) }
 
 // Secrets are KEY=VALUE pairs from secrets.env.
@@ -408,7 +386,7 @@ func (s Secrets) Save(dir string) error {
 	}
 	sort.Strings(keys)
 	var b strings.Builder
-	b.WriteString("# evr-docker secrets (mode 0600). EchoVRCE host account and webhook.\n")
+	b.WriteString("# evr-docker secrets (mode 0600). Discord webhook and backend key.\n")
 	for _, k := range keys {
 		if strings.ContainsAny(s[k], "\n\r") {
 			return fmt.Errorf("secret %s contains a line break", k)
@@ -418,26 +396,14 @@ func (s Secrets) Save(dir string) error {
 	return writeAtomic(filepath.Join(dir, "secrets.env"), []byte(b.String()), 0o600)
 }
 
-// Missing lists the account secrets a password sign-in still lacks: the
-// Discord ID. Without a password nothing is missing: from nevr-runtime v6.9.0
-// on each server signs in by a code it prints on its console (a 5.x server by
-// a device link made earlier).
-func (s Secrets) Missing() []string {
-	if s[config.EnvPassword] != "" && s[config.EnvDiscordID] == "" {
-		return []string{config.EnvDiscordID}
-	}
-	return nil
-}
-
-// GameEnv returns the secrets the game container needs.
+// GameEnv returns the secrets a server's container needs.
 func (s Secrets) GameEnv() []string {
-	var env []string
-	for _, k := range []string{config.EnvDiscordID, config.EnvPassword, config.EnvHTTPKey} {
+	for _, k := range []string{SecretHTTPKey, oldHTTPKey} {
 		if v := s[k]; v != "" {
-			env = append(env, k+"="+v)
+			return []string{SecretHTTPKey + "=" + v}
 		}
 	}
-	return env
+	return nil
 }
 
 func writeAtomic(path string, data []byte, mode os.FileMode) error {

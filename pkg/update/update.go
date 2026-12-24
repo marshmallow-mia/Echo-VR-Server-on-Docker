@@ -1,7 +1,7 @@
-// Package update rolls a new nevr-runtime out to a fleet of servers without
+// Package update rolls a new Echo-RS out to a fleet of servers without
 // cutting matches short: one idle server is pinned to the new version as a
 // canary; only if it registers is "current" switched, which every other server
-// picks up at its next match boundary.
+// switches to once nobody plays on it.
 package update
 
 import (
@@ -11,8 +11,8 @@ import (
 	"strings"
 	"time"
 
-	"github.com/marshmallow-mia/Echo-VR-Server-on-Docker/v2/pkg/nevr"
-	"github.com/marshmallow-mia/Echo-VR-Server-on-Docker/v2/pkg/status"
+	"github.com/marshmallow-mia/Echo-VR-Server-on-Docker/v3/pkg/echors"
+	"github.com/marshmallow-mia/Echo-VR-Server-on-Docker/v3/pkg/status"
 )
 
 // Fleet is how the updater sees the servers; each product implements it.
@@ -35,9 +35,8 @@ type Followers interface {
 
 // Policy chooses the target release.
 type Policy struct {
-	// Channel is one of nEVR's channels (stable, beta, ...: the release its
-	// manifest names for it) or "pinned" (Pinned). "pre", evr-docker's old
-	// "newest GitHub release", is stable (nevr.ChannelName).
+	// Channel is stable (Echo-RS's newest full release), beta (its newest of
+	// any kind) or "pinned" (Pinned).
 	Channel string
 	Pinned  string
 }
@@ -52,8 +51,8 @@ type Result struct {
 
 // Updater runs one update check.
 type Updater struct {
-	Store  nevr.Store
-	Client *nevr.Client
+	Store  echors.Store
+	Client *echors.Client
 	Fleet  Fleet
 	// CanaryTimeout bounds the wait for an idle server and for its registration.
 	CanaryTimeout time.Duration
@@ -73,10 +72,10 @@ func (u *Updater) log(f string, a ...any) {
 }
 
 // Target returns the release the policy wants.
-func (u *Updater) Target(ctx context.Context, p Policy) (nevr.Release, error) {
+func (u *Updater) Target(ctx context.Context, p Policy) (echors.Release, error) {
 	c := u.Client
 	if c == nil {
-		c = &nevr.Client{}
+		c = &echors.Client{}
 	}
 	if p.Channel == "pinned" {
 		return c.Find(ctx, p.Pinned)
@@ -85,7 +84,7 @@ func (u *Updater) Target(ctx context.Context, p Policy) (nevr.Release, error) {
 }
 
 // Check reports whether an update is available without changing anything.
-func (u *Updater) Check(ctx context.Context, p Policy) (current string, target nevr.Release, available bool, err error) {
+func (u *Updater) Check(ctx context.Context, p Policy) (current string, target echors.Release, available bool, err error) {
 	current = u.Store.Current()
 	target, err = u.Target(ctx, p)
 	if err != nil {
@@ -104,7 +103,7 @@ func (u *Updater) Run(ctx context.Context, p Policy) (Result, error) {
 	if err != nil || !available {
 		return res, err
 	}
-	u.log("installing nevr-runtime %s", target.Tag)
+	u.log("installing Echo-RS %s", target.Tag)
 	if _, err := u.Store.Install(ctx, target); err != nil {
 		return res, err
 	}

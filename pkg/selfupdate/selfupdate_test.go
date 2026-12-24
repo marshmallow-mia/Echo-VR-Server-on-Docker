@@ -13,7 +13,7 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/marshmallow-mia/Echo-VR-Server-on-Docker/v2/pkg/ghrel"
+	"github.com/marshmallow-mia/Echo-VR-Server-on-Docker/v3/pkg/ghrel"
 )
 
 func fakeGitHub(t *testing.T, body string, sum string) *httptest.Server {

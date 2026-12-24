@@ -15,11 +15,6 @@ func Fprint(w io.Writer, m Match) {
 	}
 	fmt.Fprintf(w, "%s: %s\n", state, Line(m))
 	fmt.Fprintf(w, "session:  %s (since %s)\n", dash(m.SessionID), m.StartedAt.Local().Format(time.DateTime))
-	fmt.Fprintf(w, "stats API: %s", m.API)
-	if m.APIError != "" {
-		fmt.Fprintf(w, " (%s)", m.APIError)
-	}
-	fmt.Fprintln(w)
 	if m.Status != "" {
 		fmt.Fprintf(w, "status:   %s\n", m.Status)
 	}
@@ -27,14 +22,9 @@ func Fprint(w io.Writer, m Match) {
 		if t == nil {
 			return
 		}
-		fmt.Fprintf(w, "\n%s %s\n", strings.ToUpper(name), Points(t.Points, m.Percent))
+		fmt.Fprintf(w, "\n%s %s\n", strings.ToUpper(name), Points(t.Points))
 		for _, p := range t.Players {
-			st := Stats{}
-			if p.Stats != nil {
-				st = *p.Stats
-			}
-			fmt.Fprintf(w, "  #%-3d %-24s ping %3d  pts %2d  goals %d  assists %d  saves %d  stuns %d  steals %d\n",
-				p.Number, p.Name, p.Ping, st.Points, st.Goals, st.Assists, st.Saves, st.Stuns, st.Steals)
+			fmt.Fprintf(w, "  %-24s ping %3d\n", p.Name, p.Ping)
 		}
 	}
 	team("blue", m.Blue)
@@ -62,8 +52,8 @@ func FprintHistory(w io.Writer, hist []Summary) {
 	fmt.Fprintln(w, "\nFinished matches:")
 	for _, h := range hist {
 		score := ""
-		if h.Source == "session_api" {
-			score = fmt.Sprintf("  blue %s – %s orange", Points(h.Blue, h.Percent), Points(h.Orange, h.Percent))
+		if h.Scored {
+			score = fmt.Sprintf("  blue %s – %s orange", Points(h.Blue), Points(h.Orange))
 		}
 		fmt.Fprintf(w, "  %s  %-26s %7s%s  %d players\n", h.EndedAt.Local().Format("01-02 15:04"),
 			Line(Match{GameType: h.GameType, Map: h.Map}), (time.Duration(h.Duration) * time.Second).String(), score, len(h.Players))

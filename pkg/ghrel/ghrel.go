@@ -15,13 +15,13 @@ import (
 	"strings"
 	"time"
 
-	"github.com/marshmallow-mia/Echo-VR-Server-on-Docker/v2/pkg/nevr"
+	"github.com/marshmallow-mia/Echo-VR-Server-on-Docker/v3/pkg/echors"
 )
 
 // Release is one published release.
 type Release struct {
 	Tag        string
-	Version    nevr.Version
+	Version    echors.Version
 	Prerelease bool
 	Published  time.Time
 	Notes      string
@@ -90,7 +90,7 @@ func (c *Client) List(ctx context.Context, repo string) ([]Release, error) {
 	}
 	var out []Release
 	for _, r := range raw {
-		v, err := nevr.ParseVersion(r.Tag)
+		v, err := echors.ParseVersion(r.Tag)
 		if err != nil || r.Draft {
 			continue
 		}

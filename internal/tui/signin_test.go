@@ -2,7 +2,6 @@ package tui
 
 import (
 	"context"
-	"regexp"
 	"strings"
 	"testing"
 	"time"
@@ -12,19 +11,11 @@ import (
 	tea "charm.land/bubbletea/v2"
 	"charm.land/huh/v2"
 
-	"github.com/marshmallow-mia/Echo-VR-Server-on-Docker/v2/internal/core"
-	"github.com/marshmallow-mia/Echo-VR-Server-on-Docker/v2/internal/docker"
-	"github.com/marshmallow-mia/Echo-VR-Server-on-Docker/v2/internal/hostcfg"
-	"github.com/marshmallow-mia/Echo-VR-Server-on-Docker/v2/pkg/status"
+	"github.com/marshmallow-mia/Echo-VR-Server-on-Docker/v3/internal/core"
+	"github.com/marshmallow-mia/Echo-VR-Server-on-Docker/v3/internal/docker"
+	"github.com/marshmallow-mia/Echo-VR-Server-on-Docker/v3/internal/hostcfg"
+	"github.com/marshmallow-mia/Echo-VR-Server-on-Docker/v3/pkg/status"
 )
-
-func setDeviceLink(t *testing.T, on bool) {
-	t.Helper()
-	old := core.DeviceLinkFlow
-	core.DeviceLinkFlow = on
-	t.Setenv(core.DeviceLinkEnv, "")
-	t.Cleanup(func() { core.DeviceLinkFlow = old })
-}
 
 // wizardAccountPage opens the wizard and moves past the welcome page.
 func wizardAccountPage(t *testing.T) string {
@@ -76,55 +67,29 @@ func run(cmd tea.Cmd) []tea.Msg {
 	return []tea.Msg{msg}
 }
 
-// The wizard's sign-in defaults to each server's console code; the password
-// is the second choice; the host-wide device link only with --device-link.
-func TestWizardDefaultsToTheConsoleCode(t *testing.T) {
-	setDeviceLink(t, false)
-	v := wizardAccountPage(t)
-	code, pw := strings.Index(v, "Sign-in code on each server's console"), strings.Index(v, "Discord ID and server password")
-	if code < 0 || pw < 0 || code > pw {
-		t.Fatalf("the console code must come first, the password second:\n%s", v)
-	}
-	if !strings.Contains(ansi.Strip(v), "The dashboard shows the link meanwhile.") || !strings.Contains(ansi.Strip(v), "no password stored)") {
+// The wizard says how servers sign in, uncut, and asks for no password.
+func TestWizardExplainsTheSignIn(t *testing.T) {
+	v := ansi.Strip(wizardAccountPage(t))
+	if !strings.Contains(v, "Each server prints a link") || !strings.Contains(v, "The dashboard shows the links.") {
 		t.Errorf("the note is cut:\n%s", v)
 	}
-	if !regexp.MustCompile(`> Sign-in code on each server's console`).MatchString(ansi.Strip(v)) {
-		t.Errorf("the console code is not preselected:\n%s", v)
-	}
-	if strings.Contains(v, "Device link") || strings.Contains(v, "Server password") {
-		t.Fatalf("without --device-link: no device link, and no password field before it is chosen:\n%s", v)
+	if strings.Contains(strings.ToLower(v), "password") {
+		t.Errorf("the wizard asks for a password:\n%s", v)
 	}
 }
 
-func TestWizardOffersTheDeviceLinkWithTheSwitch(t *testing.T) {
-	setDeviceLink(t, true)
-	if v := wizardAccountPage(t); !strings.Contains(v, "Device link") {
-		t.Fatalf("with --device-link the wizard offers the device link too:\n%s", v)
-	}
-}
-
-func TestAccountScreenWithTheConsoleCode(t *testing.T) {
-	setDeviceLink(t, false)
+func TestAccountScreen(t *testing.T) {
 	m := newModel(context.Background(), t.TempDir())
-	m.account = &accountInfo{err: core.ErrSignInByCode}
-	v := m.renderAccount()
-	if !strings.Contains(v, "echovrce.com/device") || !strings.Contains(v, "to sign in with your Discord ID and server password instead") {
-		t.Errorf("console code screen:\n%s", v)
-	}
-	if strings.Contains(v, "Error") || strings.Contains(v, "link this host") {
-		t.Errorf("the console code is not an error, and no device link without the switch:\n%s", v)
-	}
-}
-
-func TestAccountScreenIgnoresLWithoutTheSwitch(t *testing.T) {
-	setDeviceLink(t, false)
-	m := newModel(context.Background(), t.TempDir())
-	m.screen = scrAccount
-	if _, cmd := m.updateAccount(tea.KeyPressMsg{Code: 'l', Text: "l"}); cmd != nil {
-		t.Fatal("l must do nothing without --device-link")
-	}
-	if m.busyTitle != "" {
-		t.Fatalf("a task started: %q", m.busyTitle)
+	m.account = &accountInfo{servers: []core.SignIn{
+		{Server: "echo-1", SignedIn: true, Username: "host"},
+		{Server: "echo-2", URL: "https://echovrce.com/device?code=TEST"},
+		{Server: "echo-3"},
+	}}
+	v := ansi.Strip(m.renderAccount())
+	for _, want := range []string{"signed in as host", "approve it at https://echovrce.com/device?code=TEST", "start it to get its link"} {
+		if !strings.Contains(v, want) {
+			t.Errorf("no %q in:\n%s", want, v)
+		}
 	}
 }
 

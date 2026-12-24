@@ -7,7 +7,7 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/marshmallow-mia/Echo-VR-Server-on-Docker/v2/pkg/game"
+	"github.com/marshmallow-mia/Echo-VR-Server-on-Docker/v3/pkg/legacy"
 )
 
 func touchFile(t *testing.T, p, body string) {
@@ -38,7 +38,7 @@ func TestCleanupLegacyDefaultsMoveLogsOnly(t *testing.T) {
 	if err := cleanupLegacy(context.Background(), l, data, MigrateOptions{}, func(string) {}); err != nil {
 		t.Fatal(err)
 	}
-	if !isFile(filepath.Join(data, game.V1LogsDir, "0123456789ab", "a.log")) {
+	if !isFile(filepath.Join(data, legacy.V1LogsDir, "0123456789ab", "a.log")) {
 		t.Error("logs not moved")
 	}
 	if !isFile(filepath.Join(l.RepoDir, "run.sh")) || !isFile(filepath.Join(l.GameDir, "bin", "win10", "echovr.exe")) {
@@ -55,7 +55,7 @@ func TestCleanupLegacyRemovesEverythingAsked(t *testing.T) {
 	if _, err := os.Stat(l.RepoDir); !os.IsNotExist(err) {
 		t.Errorf("old checkout left: %v", err)
 	}
-	if !isFile(filepath.Join(data, game.V1LogsDir, "0123456789ab", "a.log")) {
+	if !isFile(filepath.Join(data, legacy.V1LogsDir, "0123456789ab", "a.log")) {
 		t.Error("logs lost")
 	}
 	b, _ := os.ReadFile(l.CronFile)

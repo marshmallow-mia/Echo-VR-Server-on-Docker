@@ -5,17 +5,12 @@ import (
 	"errors"
 	"fmt"
 	"os"
-	"strings"
-	"time"
 
 	"gopkg.in/yaml.v3"
 
-	"github.com/marshmallow-mia/Echo-VR-Server-on-Docker/v2/internal/hostcfg"
-	"github.com/marshmallow-mia/Echo-VR-Server-on-Docker/v2/pkg/game"
-	"github.com/marshmallow-mia/Echo-VR-Server-on-Docker/v2/pkg/instance"
-	"github.com/marshmallow-mia/Echo-VR-Server-on-Docker/v2/pkg/nevr"
-	"github.com/marshmallow-mia/Echo-VR-Server-on-Docker/v2/pkg/nevr/auth"
-	"github.com/marshmallow-mia/Echo-VR-Server-on-Docker/v2/pkg/nevr/config"
+	"github.com/marshmallow-mia/Echo-VR-Server-on-Docker/v3/internal/hostcfg"
+	"github.com/marshmallow-mia/Echo-VR-Server-on-Docker/v3/pkg/echors"
+	"github.com/marshmallow-mia/Echo-VR-Server-on-Docker/v3/pkg/instance"
 )
 
 // Answers drive a non-interactive setup (`evr-docker init --answers f.yaml`)
@@ -30,23 +25,10 @@ type Answers struct {
 	FirstPort int      `yaml:"first_port,omitempty"`
 	Regions   []string `yaml:"regions,omitempty"`
 	Guilds    []string `yaml:"guilds,omitempty"`
-	Account   struct {
-		DiscordID string `yaml:"discord_id"`
-		Password  string `yaml:"password"`
-		HTTPKey   string `yaml:"http_key,omitempty"` // optional; defaults to the public key
-		// DeviceLink links the host at echovrce.com/device when there is no
-		// password (old, nevr-runtime 5.x only; needs DeviceLinkEnabled).
-		// Without it, each server signs in by its console code.
-		DeviceLink bool `yaml:"device_link,omitempty"`
-	} `yaml:"account"`
-	Game struct {
-		Source string `yaml:"source"` // mirror (default), dir, archive, skip
-		Path   string `yaml:"path,omitempty"`
-		Mirror string `yaml:"mirror,omitempty"`
-	} `yaml:"game"`
+	// HTTPKey is the backend key; empty uses the public one.
+	HTTPKey string `yaml:"http_key,omitempty"`
 	Runtime struct {
-		Updater string `yaml:"updater,omitempty"` // nevr (default), evr-docker
-		Channel string `yaml:"channel,omitempty"` // a nEVR channel (stable by default, beta, ...) or pinned
+		Channel string `yaml:"channel,omitempty"` // stable (default), beta or pinned
 		Pinned  string `yaml:"pinned,omitempty"`
 	} `yaml:"runtime"`
 	Start bool `yaml:"start"`
@@ -54,7 +36,7 @@ type Answers struct {
 	Instances []hostcfg.Instance `yaml:"-"`
 }
 
-// LoadAnswers reads an answers file; secrets may be given as ${ENV} references.
+// LoadAnswers reads an answers file; values may be ${ENV} references.
 func LoadAnswers(path string) (Answers, error) {
 	var a Answers
 	b, err := os.ReadFile(path)
@@ -70,23 +52,8 @@ func LoadAnswers(path string) (Answers, error) {
 // Validate checks answers before anything is changed.
 func (an *Answers) Validate() error {
 	var errs []error
-	// Without a password each server signs in by its console code (v6.9.0+),
-	// or, with DeviceLinkEnabled, the host is linked at echovrce.com/device
-	// during setup and the Discord ID comes from the backend.
-	if an.Account.Password != "" && (an.Account.DiscordID == "" || strings.Trim(an.Account.DiscordID, "0123456789") != "") {
-		errs = append(errs, errors.New("account.discord_id must be your numeric Discord user ID"))
-	}
 	if an.Servers < 0 || an.Servers > 64 {
 		errs = append(errs, errors.New("servers must be between 0 and 64"))
-	}
-	switch an.Game.Source {
-	case "", "mirror", "skip":
-	case "dir", "archive":
-		if an.Game.Path == "" {
-			errs = append(errs, fmt.Errorf("game.path is required for source %s", an.Game.Source))
-		}
-	default:
-		errs = append(errs, fmt.Errorf("game.source must be mirror, dir, archive or skip, got %q", an.Game.Source))
 	}
 	if err := (instance.Settings{Regions: an.Regions, Guilds: an.Guilds}).Validate(); err != nil {
 		errs = append(errs, err)
@@ -135,60 +102,16 @@ func Init(ctx context.Context, dir string, an Answers, progress func(step, detai
 		cfg.Defaults.Guilds = an.Guilds
 	}
 	if an.Runtime.Channel != "" {
-		cfg.Runtime.Channel, cfg.Runtime.Pinned = nevr.ChannelName(an.Runtime.Channel), an.Runtime.Pinned
-		if cfg.Runtime.Channel == "pinned" {
-			cfg.Runtime.Updater = hostcfg.UpdaterHost // nEVR would update itself away from the pin
-		}
-	}
-	if an.Runtime.Updater != "" {
-		cfg.Runtime.Updater = an.Runtime.Updater
+		cfg.Runtime.Channel, cfg.Runtime.Pinned = echors.ChannelName(an.Runtime.Channel), an.Runtime.Pinned
 	}
 	sec, err := hostcfg.LoadSecrets(dir)
 	if err != nil {
 		return nil, err
 	}
-	if an.Account.DiscordID != "" {
-		sec[config.EnvDiscordID] = an.Account.DiscordID
-	}
-	if an.Account.Password != "" {
-		sec[config.EnvPassword] = an.Account.Password
-	}
-	if an.Account.HTTPKey != "" {
-		sec[config.EnvHTTPKey] = an.Account.HTTPKey
+	if an.HTTPKey != "" {
+		sec[hostcfg.SecretHTTPKey] = an.HTTPKey
 	}
 	a := &App{Dir: dir, Cfg: cfg, Secrets: sec}
-
-	var s auth.Session
-	switch {
-	case sec[config.EnvPassword] == "" && !a.DeviceLinked() && !(an.Account.DeviceLink && DeviceLinkEnabled()):
-		say("Account", "no password: "+SignInCodeNote)
-	case sec[config.EnvPassword] == "" && !a.DeviceLinked():
-		say("Account", "no password: linking this host at echovrce.com/device")
-		say("Account", ResetPasswordNote)
-		if err := os.MkdirAll(dir, 0o755); err != nil {
-			return nil, err
-		}
-		s, err = a.LinkDevice(ctx, func(url, code string, expires time.Time) {
-			say("Account", "open "+url+" and approve the code "+code+" (valid until "+expires.Local().Format(time.TimeOnly)+")")
-		})
-		if err != nil {
-			return nil, fmt.Errorf("%w: %w", ErrDeviceLink, err)
-		}
-	default:
-		say("Account", "checking the EchoVRCE login")
-		if s, err = a.Login(ctx); err != nil {
-			return nil, fmt.Errorf("account check: %w", err)
-		}
-	}
-	switch {
-	case a.SignsInByCode():
-	case !s.MembershipsKnown:
-		say("Account", s.Username+" signed in with the device link")
-	case len(s.HostGuilds()) == 0:
-		say("Account", "warning: this account has the server host role in no guild; servers will register but get no matches")
-	default:
-		say("Account", fmt.Sprintf("%s can host for %d guild(s)", s.Username, len(s.HostGuilds())))
-	}
 	if err := os.MkdirAll(cfg.DataDir, 0o755); err != nil {
 		return nil, err
 	}
@@ -197,38 +120,12 @@ func Init(ctx context.Context, dir string, an Answers, progress func(step, detai
 	}
 	say("Config", "saved to "+cfg.Path())
 
-	games := a.Games(func(p game.Progress) {
-		detail := p.Detail
-		if p.Percent >= 0 {
-			detail = fmt.Sprintf("%d%% %s", p.Percent, p.Detail)
-		}
-		say("Game: "+p.Step, detail)
-	})
-	if _, err := games.Current(); err != nil || an.Game.Source == "dir" || an.Game.Source == "archive" {
-		switch an.Game.Source {
-		case "skip":
-			say("Game", "skipped; install it later (key g in the dashboard, or evr-docker game install)")
-			err = nil // games.Current's "not installed" is what skip means
-		case "dir":
-			_, err = games.FromDir(ctx, an.Game.Path)
-		case "archive":
-			_, err = games.FromArchive(ctx, an.Game.Path)
-		default:
-			_, err = games.FromMirror(ctx, an.Game.Mirror)
-		}
-		if err != nil {
-			return a, fmt.Errorf("game install: %w", err)
-		}
-	} else {
-		say("Game", "already installed")
-	}
-
-	say("Runtime", "installing nevr-runtime")
+	say("Runtime", "installing Echo-RS")
 	tag, err := a.EnsureRuntime(ctx)
 	if err != nil {
 		return a, err
 	}
-	say("Runtime", "nevr-runtime "+tag)
+	say("Runtime", "Echo-RS "+tag)
 
 	for _, in := range an.Instances {
 		if _, exists := a.Cfg.Instance(in.Name); !exists {
@@ -258,6 +155,7 @@ func Init(ctx context.Context, dir string, an Answers, progress func(step, detai
 			return a, err
 		}
 	}
+	say("Account", SignInNote)
 	say("Done", fmt.Sprintf("%d server(s) configured", len(a.Cfg.Instances)))
 	return a, nil
 }

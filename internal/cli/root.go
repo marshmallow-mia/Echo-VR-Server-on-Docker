@@ -17,8 +17,8 @@ import (
 	"github.com/spf13/cobra"
 	"golang.org/x/term"
 
-	"github.com/marshmallow-mia/Echo-VR-Server-on-Docker/v2/internal/core"
-	"github.com/marshmallow-mia/Echo-VR-Server-on-Docker/v2/internal/hostcfg"
+	"github.com/marshmallow-mia/Echo-VR-Server-on-Docker/v3/internal/core"
+	"github.com/marshmallow-mia/Echo-VR-Server-on-Docker/v3/internal/hostcfg"
 )
 
 // Version is set at build time.
@@ -43,12 +43,12 @@ func Execute() int {
 	g := &globals{out: os.Stdout}
 	root := &cobra.Command{
 		Use:   "evr-docker",
-		Short: "Install and manage Echo VR dedicated servers (nevr-runtime) on Docker",
-		Long: `evr-docker installs and runs Echo VR dedicated servers with nevr-runtime in Docker.
+		Short: "Install and manage Echo VR dedicated servers (Echo-RS) on Docker",
+		Long: `evr-docker installs and runs Echo VR dedicated servers with Echo-RS in Docker.
 
 Run it without arguments for the interactive TUI, or use the commands below.
-Configuration lives in /etc/evr-docker (config.yaml, secrets.env); game files,
-runtimes and per-server data in /srv/echovr.`,
+Configuration lives in /etc/evr-docker (config.yaml, secrets.env); Echo-RS
+versions and per-server data in /srv/echovr.`,
 		SilenceUsage:  true,
 		SilenceErrors: true,
 		Version:       Version,
@@ -60,11 +60,9 @@ runtimes and per-server data in /srv/echovr.`,
 		},
 	}
 	root.PersistentFlags().StringVar(&g.configDir, "config-dir", hostcfg.Dir(), "configuration directory")
-	root.PersistentFlags().BoolVar(&core.DeviceLinkFlow, "device-link", false, "offer the old host-wide echovrce.com/device link (nevr-runtime 5.x only; also "+core.DeviceLinkEnv+"=1)")
-	_ = root.PersistentFlags().MarkHidden("device-link")
 	root.PersistentFlags().BoolVar(&g.json, "json", false, "print machine-readable JSON")
 	root.PersistentFlags().BoolVarP(&g.yes, "yes", "y", false, "do not ask for confirmation")
-	root.AddCommand(initCmd(g), doctorCmd(g), serverCmd(g), gameCmd(g), runtimeCmd(g), accountCmd(g),
+	root.AddCommand(initCmd(g), doctorCmd(g), serverCmd(g), runtimeCmd(g), accountCmd(g),
 		configCmd(g), exportCmd(g), agentCmd(g), updateCmd(g), migrateCmd(g), postUpdateCmd(g))
 	if err := root.ExecuteContext(ctx); err != nil {
 		fmt.Fprintln(os.Stderr, "error:", err)
@@ -83,10 +81,6 @@ func hintFor(err error) string {
 	switch {
 	case errors.Is(err, hostcfg.ErrNotInitialized):
 		return "Set up with: evr-docker (the wizard) or evr-docker init --help"
-	case errors.Is(err, core.ErrNoAccount), errors.Is(err, core.ErrDeviceLink):
-		return "Sign in with: evr-docker account set (Discord ID and server password), or evr-docker account code (each server's console code, nevr-runtime v6.9.0+)"
-	case errors.Is(err, core.ErrSignInByCode):
-		return "evr-docker server logs NAME shows a server's code; evr-docker account set signs in with a password instead"
 	}
 	return ""
 }
@@ -128,18 +122,6 @@ func (g *globals) say(format string, args ...any) {
 	if !g.json {
 		fmt.Fprintf(g.out, format+"\n", args...)
 	}
-}
-
-// readSecret reads a value from stdin (piped) or prompts without echo.
-func readSecret(prompt string) (string, error) {
-	if !term.IsTerminal(int(os.Stdin.Fd())) {
-		b, err := io.ReadAll(io.LimitReader(os.Stdin, 4096))
-		return strings.TrimSpace(string(b)), err
-	}
-	fmt.Fprint(os.Stderr, prompt)
-	b, err := term.ReadPassword(int(os.Stdin.Fd()))
-	fmt.Fprintln(os.Stderr)
-	return strings.TrimSpace(string(b)), err
 }
 
 func splitList(s string) []string {

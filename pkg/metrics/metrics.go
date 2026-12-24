@@ -8,7 +8,7 @@ import (
 	"github.com/prometheus/client_golang/prometheus/collectors"
 	"github.com/prometheus/client_golang/prometheus/promhttp"
 
-	"github.com/marshmallow-mia/Echo-VR-Server-on-Docker/v2/pkg/status"
+	"github.com/marshmallow-mia/Echo-VR-Server-on-Docker/v3/pkg/status"
 )
 
 // Sample is one instance as the collector sees it.
@@ -29,7 +29,7 @@ var (
 	descSessions = prometheus.NewDesc("evr_server_sessions_total", "Matches hosted since the container started.", []string{"instance"}, nil)
 	descRestarts = prometheus.NewDesc("evr_server_restarts_total", "Game process restarts since the container started.", []string{"instance"}, nil)
 	descSince    = prometheus.NewDesc("evr_server_state_since_seconds", "Unix time the server entered its current state.", []string{"instance"}, nil)
-	descRuntime  = prometheus.NewDesc("evr_server_runtime_info", "nevr-runtime version the server runs.", []string{"instance", "version"}, nil)
+	descRuntime  = prometheus.NewDesc("evr_server_runtime_info", "Echo-RS version the server runs.", []string{"instance", "version"}, nil)
 )
 
 type collector struct{ src Source }

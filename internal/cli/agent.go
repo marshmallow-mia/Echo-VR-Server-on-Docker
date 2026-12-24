@@ -9,10 +9,10 @@ import (
 
 	"github.com/spf13/cobra"
 
-	"github.com/marshmallow-mia/Echo-VR-Server-on-Docker/v2/internal/agent"
-	"github.com/marshmallow-mia/Echo-VR-Server-on-Docker/v2/internal/hostcfg"
-	"github.com/marshmallow-mia/Echo-VR-Server-on-Docker/v2/pkg/notify"
-	"github.com/marshmallow-mia/Echo-VR-Server-on-Docker/v2/pkg/updates"
+	"github.com/marshmallow-mia/Echo-VR-Server-on-Docker/v3/internal/agent"
+	"github.com/marshmallow-mia/Echo-VR-Server-on-Docker/v3/internal/hostcfg"
+	"github.com/marshmallow-mia/Echo-VR-Server-on-Docker/v3/pkg/notify"
+	"github.com/marshmallow-mia/Echo-VR-Server-on-Docker/v3/pkg/updates"
 )
 
 func agentCmd(g *globals) *cobra.Command {
@@ -92,7 +92,7 @@ func agentCmd(g *globals) *cobra.Command {
 
 // component finds an updatable part by name.
 func component(comps []updates.Component, name string) (updates.Component, error) {
-	alias := map[string]string{"evr-docker": "self", "nevr-runtime": "runtime", "nevr": "runtime"}
+	alias := map[string]string{"evr-docker": "self", "echo-rs": "runtime"}
 	if a, ok := alias[name]; ok {
 		name = a
 	}
@@ -145,10 +145,9 @@ func updateCmd(g *globals) *cobra.Command {
 	}
 	cmd := &cobra.Command{
 		Use:   "update",
-		Short: "Updates of evr-docker itself, the game files and nevr-runtime",
-		Long: `Without a subcommand: check every part. Parts: self (evr-docker), game
-(the shared game files; repairs them from the mirror), runtime (nevr-runtime,
-rolled out on one idle server first). "update settings" chooses per part:
+		Short: "Updates of evr-docker itself and Echo-RS",
+		Long: `Without a subcommand: check every part. Parts: self (evr-docker), runtime
+(Echo-RS, rolled out on one idle server first). "update settings" chooses per part:
 off, notify (check and alert) or auto (install; needs the agent).`,
 		Args: cobra.NoArgs,
 		RunE: check,
@@ -171,7 +170,7 @@ off, notify (check and alert) or auto (install; needs the agent).`,
 			}
 			return g.print(vs, func(w io.Writer) {
 				if len(vs) == 0 {
-					fmt.Fprintln(w, c.Title()+" has no versions to choose from; apply repairs it from the mirror.")
+					fmt.Fprintln(w, c.Title()+" has no versions to choose from.")
 				}
 				for _, v := range vs {
 					fmt.Fprintln(w, v)
@@ -205,7 +204,7 @@ off, notify (check and alert) or auto (install; needs the agent).`,
 	}
 	apply.Flags().StringVar(&version, "version", "", "version to install (default: the newest; see update ls)")
 	cmd.AddCommand(apply)
-	var self, game, rt, window string
+	var self, rt, window string
 	var hours int
 	settings := &cobra.Command{
 		Use: "settings", Short: "Show or change how each part is updated",
@@ -220,7 +219,7 @@ off, notify (check and alert) or auto (install; needs the agent).`,
 				flag string
 				dst  *string
 				val  string
-			}{{"self", &u.Self, self}, {"game", &u.Game, game}, {"runtime", &u.Runtime, rt}, {"window", &u.Window, window}} {
+			}{{"self", &u.Self, self}, {"runtime", &u.Runtime, rt}, {"window", &u.Window, window}} {
 				if fl.Changed(f.flag) {
 					*f.dst = f.val
 				}
@@ -234,7 +233,7 @@ off, notify (check and alert) or auto (install; needs the agent).`,
 				}
 			}
 			return g.print(u, func(w io.Writer) {
-				fmt.Fprintf(w, "self:        %s\ngame:        %s\nruntime:     %s\nwindow:      %s\ncheck every: %s\n", u.Self, u.Game, u.Runtime, orDash(u.Window), a.Cfg.Updates.Settings().Interval())
+				fmt.Fprintf(w, "self:        %s\nruntime:     %s\nwindow:      %s\ncheck every: %s\n", u.Self, u.Runtime, orDash(u.Window), a.Cfg.Updates.Settings().Interval())
 				if !agent.ServiceInstalled() {
 					fmt.Fprintln(w, "\nThe agent is not installed: nothing is checked or installed in the background (evr-docker agent install).")
 				}
@@ -243,8 +242,7 @@ off, notify (check and alert) or auto (install; needs the agent).`,
 	}
 	sf := settings.Flags()
 	sf.StringVar(&self, "self", "", "evr-docker itself: off, notify or auto")
-	sf.StringVar(&game, "game", "", "game files: off, notify or auto")
-	sf.StringVar(&rt, "runtime", "", "nevr-runtime: off, notify or auto")
+	sf.StringVar(&rt, "runtime", "", "Echo-RS: off, notify or auto")
 	sf.StringVar(&window, "window", "", `automatic installs only in this local time window, e.g. 04:00-06:00 ("" = any time)`)
 	sf.IntVar(&hours, "check-hours", 0, "hours between checks")
 	cmd.AddCommand(settings)
@@ -258,6 +256,14 @@ func postUpdateCmd(g *globals) *cobra.Command {
 			a, err := g.app()
 			if err != nil {
 				return err
+			}
+			if err := a.Save(); err != nil { // in the new version's format
+				return err
+			}
+			if tag, err := a.EnsureRuntime(cmd.Context()); err != nil {
+				g.say("Echo-RS is not downloaded yet, the servers start with the image's own version: %v", err)
+			} else {
+				g.say("Echo-RS %s is installed", tag)
 			}
 			if a.Cfg.Image != hostcfg.DefaultImage {
 				g.say("servers keep the configured image %s", a.Cfg.Image)

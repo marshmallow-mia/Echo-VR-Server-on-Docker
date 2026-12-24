@@ -17,9 +17,9 @@ type State string
 
 const (
 	StateStarting State = "starting" // process launched, not registered yet
-	// StateAwaitingApproval: a server without a password (nevr-runtime v6.9.0
-	// on) printed a sign-in code and waits until the host approves it at
-	// SignInURL; a new code follows when one runs out.
+	// StateAwaitingApproval: the server has no sign-in yet, printed a code and
+	// waits until the host approves it at SignInURL; a new code follows when
+	// one runs out.
 	StateAwaitingApproval State = "awaiting_approval"
 	StateRegistered       State = "registered" // waiting for a match
 	StateInSession        State = "in_session" // hosting a match
@@ -42,10 +42,8 @@ type Status struct {
 	UpdatedAt      time.Time `json:"updated_at"`
 	PID            int       `json:"pid,omitempty"`
 	Port           int       `json:"port"`
-	HTTPPort       int       `json:"http_port,omitempty"`
 	PublicIP       string    `json:"public_ip,omitempty"`
 	RuntimeVersion string    `json:"runtime_version,omitempty"`
-	GameVersion    string    `json:"game_version,omitempty"`
 	Session        string    `json:"session,omitempty"`
 	SessionsTotal  int       `json:"sessions_total"`
 	Restarts       int       `json:"restarts"`
@@ -60,29 +58,20 @@ type Status struct {
 	// GameType and Map describe the match in StateInSession (from the log).
 	GameType string `json:"game_type,omitempty"`
 	Map      string `json:"map,omitempty"`
-	// SessionAPI is "on" or "off": whether the running game's HTTP API (match
-	// stats) is switched on. SessionAPINext differs from it when the setting
-	// changed and the game picks it up at its next start (after the match).
-	SessionAPI     string `json:"session_api,omitempty"`
-	SessionAPINext string `json:"session_api_next,omitempty"`
+	// Players counts the players of the match.
+	Players int `json:"players,omitempty"`
+	// Account is the EchoVRCE name the server signs in with.
+	Account string `json:"account,omitempty"`
 
-	// Health, from the runtime's log. ServerDB is the matchmaker's socket:
+	// Health, from Echo-RS's log. ServerDB is the matchmaker's socket:
 	// "connected" or "disconnected" since ServerDBSince; ServerDBReconnects
-	// counts its reconnects in this game process. ServerID is the
-	// matchmaker's id for the server. CrashRecoveries counts the game loop
-	// crashes the runtime survived since the supervisor started. Exits are
-	// the last game process exits, newest first.
+	// counts its reconnects in this process. ServerID is the matchmaker's id
+	// for the server. Exits are the last process exits, newest first.
 	ServerDB           string    `json:"serverdb,omitempty"`
 	ServerDBSince      time.Time `json:"serverdb_since,omitzero"`
 	ServerDBReconnects int       `json:"serverdb_reconnects,omitempty"`
 	ServerID           string    `json:"server_id,omitempty"`
-	CrashRecoveries    int       `json:"crash_recoveries,omitempty"`
 	Exits              []Exit    `json:"exits,omitempty"`
-	// Telemetry is "on" when the running game streams nevr-runtime's
-	// telemetry to the supervisor, "off" when not; TelemetryConnected while
-	// its connection is open.
-	Telemetry          string `json:"telemetry,omitempty"`
-	TelemetryConnected bool   `json:"telemetry_connected,omitempty"`
 }
 
 // ExitsMax is how many exits Status keeps.
@@ -103,14 +92,6 @@ func (s *Status) AddExit(e Exit) {
 	if len(s.Exits) > ExitsMax {
 		s.Exits = s.Exits[:ExitsMax]
 	}
-}
-
-// OnOff is "on" or "off".
-func OnOff(b bool) string {
-	if b {
-		return "on"
-	}
-	return "off"
 }
 
 // Write stores s at path atomically.

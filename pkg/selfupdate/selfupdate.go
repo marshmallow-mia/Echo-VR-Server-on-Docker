@@ -11,8 +11,8 @@ import (
 	"runtime"
 	"strings"
 
-	"github.com/marshmallow-mia/Echo-VR-Server-on-Docker/v2/pkg/ghrel"
-	"github.com/marshmallow-mia/Echo-VR-Server-on-Docker/v2/pkg/nevr"
+	"github.com/marshmallow-mia/Echo-VR-Server-on-Docker/v3/pkg/echors"
+	"github.com/marshmallow-mia/Echo-VR-Server-on-Docker/v3/pkg/ghrel"
 )
 
 // Updater updates one binary from one repo's releases.
@@ -54,7 +54,7 @@ func Pick(rels []ghrel.Release, current, version string) (ghrel.Release, error) 
 		return ghrel.Release{}, fmt.Errorf("release %s not found", version)
 	}
 	pre := true
-	if cv, err := nevr.ParseVersion(current); err == nil && cv.Pre == "" {
+	if cv, err := echors.ParseVersion(current); err == nil && cv.Pre == "" {
 		for _, r := range rels {
 			if !r.Prerelease {
 				pre = false
@@ -73,11 +73,11 @@ func Pick(rels []ghrel.Release, current, version string) (ghrel.Release, error) 
 // Newer reports whether tag is newer than the running version. Development
 // builds count every release as newer.
 func Newer(current, tag string) bool {
-	cv, err := nevr.ParseVersion(current)
+	cv, err := echors.ParseVersion(current)
 	if err != nil {
 		return true
 	}
-	tv, err := nevr.ParseVersion(tag)
+	tv, err := echors.ParseVersion(tag)
 	return err == nil && cv.Less(tv)
 }
 

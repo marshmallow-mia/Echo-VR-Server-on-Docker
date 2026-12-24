@@ -15,12 +15,11 @@ import (
 	"charm.land/huh/v2"
 	"gopkg.in/yaml.v3"
 
-	"github.com/marshmallow-mia/Echo-VR-Server-on-Docker/v2/internal/agent"
-	"github.com/marshmallow-mia/Echo-VR-Server-on-Docker/v2/internal/core"
-	"github.com/marshmallow-mia/Echo-VR-Server-on-Docker/v2/internal/hostcfg"
-	"github.com/marshmallow-mia/Echo-VR-Server-on-Docker/v2/pkg/game"
-	"github.com/marshmallow-mia/Echo-VR-Server-on-Docker/v2/pkg/nevr/config"
-	ui "github.com/marshmallow-mia/Echo-VR-Server-on-Docker/v2/pkg/tui"
+	"github.com/marshmallow-mia/Echo-VR-Server-on-Docker/v3/internal/agent"
+	"github.com/marshmallow-mia/Echo-VR-Server-on-Docker/v3/internal/core"
+	"github.com/marshmallow-mia/Echo-VR-Server-on-Docker/v3/internal/hostcfg"
+	"github.com/marshmallow-mia/Echo-VR-Server-on-Docker/v3/pkg/legacy"
+	ui "github.com/marshmallow-mia/Echo-VR-Server-on-Docker/v3/pkg/tui"
 )
 
 type legacyMsg struct {
@@ -32,12 +31,11 @@ type legacyMsg struct {
 func (m *model) menu() tea.Cmd {
 	choice := "updates"
 	f := huh.NewForm(huh.NewGroup(huh.NewSelect[string]().Title("What do you want to do?").Options(
-		huh.NewOption("Updates (evr-docker, game files, nevr-runtime)", "updates"),
-		huh.NewOption("Runtime versions", "runtime"),
-		huh.NewOption("EchoVRCE account", "account"),
+		huh.NewOption("Updates (evr-docker, Echo-RS)", "updates"),
+		huh.NewOption("Echo-RS versions", "runtime"),
+		huh.NewOption("EchoVRCE sign-ins", "account"),
 		huh.NewOption("Discord alerts and the background service", "alerts"),
 		huh.NewOption("Number of servers", "scale"),
-		huh.NewOption("Install or check the game files", "game"),
 		huh.NewOption("Check the host (doctor)", "doctor"),
 		huh.NewOption("Show the configuration", "show"),
 		huh.NewOption("Edit the configuration file", "edit"),
@@ -57,8 +55,6 @@ func (m *model) menu() tea.Cmd {
 			return m.alertsForm()
 		case "scale":
 			return m.scaleForm()
-		case "game":
-			return m.installGameTask()
 		case "doctor":
 			m.screen, m.checks = scrDoctor, nil
 			return m.loadChecks()
@@ -161,15 +157,12 @@ func (m *model) showConfig() {
 	} else {
 		b.WriteString(ui.Subtle.Render("# "+m.app.Cfg.Path()) + "\n" + string(out))
 	}
-	for _, k := range []string{config.EnvDiscordID, config.EnvPassword, config.EnvHTTPKey, hostcfg.SecretWebhook} {
+	for _, k := range []string{hostcfg.SecretHTTPKey, hostcfg.SecretWebhook} {
 		state := "not set"
 		if m.app.Secrets[k] != "" {
 			state = "set"
 		}
 		b.WriteString(ui.Subtle.Render(fmt.Sprintf("# secret %s: %s", k, state)) + "\n")
-	}
-	if m.app.DeviceLinked() {
-		b.WriteString(ui.Subtle.Render("# device link: "+filepath.Join(m.dir, core.DeviceFile)) + "\n")
 	}
 	lines := strings.Split(b.String(), "\n")
 	if n := m.height - 6; n > 0 && len(lines) > n {
@@ -249,19 +242,10 @@ func legacySummary(l core.Legacy) string {
 	for _, c := range l.Containers {
 		fmt.Fprintf(&b, "  %-20s port %-6d %s\n", c.Name, c.Port, c.State)
 	}
-	state := "ok"
-	if !l.GameOK {
-		state = l.GameErr
+	if l.GameDir != "" {
+		fmt.Fprintf(&b, "Old game files: %s (Echo-RS does not need them)\n", l.GameDir)
 	}
-	fmt.Fprintf(&b, "Game files: %s (%s)\n", orDash(l.GameDir), state)
-	acct := "not found (sign in afterwards with c)"
-	if l.DiscordID != "" {
-		acct = "Discord ID " + l.DiscordID
-		if l.Password != "" {
-			acct += ", password found"
-		}
-	}
-	fmt.Fprintf(&b, "Account: %s\n", acct)
+	b.WriteString("Sign-in: each new server prints its own link to approve\n")
 	if l.CronFile != "" {
 		fmt.Fprintf(&b, "The old update cron job in %s is turned off.\n", l.CronFile)
 	}
@@ -269,7 +253,7 @@ func legacySummary(l core.Legacy) string {
 		fmt.Fprintf(&b, "Old scripts: %s\n", l.RepoDir)
 	}
 	if l.GameDir != "" {
-		fmt.Fprintf(&b, "Old logs: %s", game.Size(l.LogsSize))
+		fmt.Fprintf(&b, "Old logs: %s", legacy.Size(l.LogsSize))
 	}
 	return strings.TrimSuffix(b.String(), "\n")
 }
@@ -296,9 +280,9 @@ func (m *model) migrateForm(msg legacyMsg) tea.Cmd {
 	}
 	fields := []huh.Field{
 		huh.NewNote().Title("v1 installation found").Description(legacySummary(msg.l)),
-		huh.NewInput().Title("Old game directory").Description("The folder with bin/win10/echovr.exe; its files are reused, not copied.").Value(&gameDir),
+		huh.NewInput().Title("Old game directory").Description("Its logs can be moved. The game files stay unless you delete them below.").Value(&gameDir),
 		huh.NewSelect[string]().Title("Old logs").Options(
-			huh.NewOption("Move them to "+filepath.Join(hostcfg.DefaultDataDir, game.V1LogsDir), core.LogsMove),
+			huh.NewOption("Move them to "+filepath.Join(hostcfg.DefaultDataDir, legacy.V1LogsDir), core.LogsMove),
 			huh.NewOption("Keep them in the old game folder", core.LogsKeep),
 			huh.NewOption("Delete them", core.LogsDelete),
 		).Value(&logs),
@@ -344,7 +328,7 @@ func (m *model) migrateForm(msg legacyMsg) tea.Cmd {
 				if sure {
 					opts.Remove = remove
 				}
-				a, err := core.Migrate(ctx, m.dir, l, "", "", "", "", opts, func(step, detail string) { say(step + ": " + detail) })
+				a, err := core.Migrate(ctx, m.dir, l, "", "", "", opts, func(step, detail string) { say(step + ": " + detail) })
 				app = a
 				if err == nil {
 					say("Done.")

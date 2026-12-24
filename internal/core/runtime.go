@@ -7,10 +7,9 @@ import (
 	"strings"
 	"time"
 
-	"github.com/marshmallow-mia/Echo-VR-Server-on-Docker/v2/internal/hostcfg"
-	"github.com/marshmallow-mia/Echo-VR-Server-on-Docker/v2/pkg/nevr"
-	"github.com/marshmallow-mia/Echo-VR-Server-on-Docker/v2/pkg/status"
-	"github.com/marshmallow-mia/Echo-VR-Server-on-Docker/v2/pkg/update"
+	"github.com/marshmallow-mia/Echo-VR-Server-on-Docker/v3/pkg/echors"
+	"github.com/marshmallow-mia/Echo-VR-Server-on-Docker/v3/pkg/status"
+	"github.com/marshmallow-mia/Echo-VR-Server-on-Docker/v3/pkg/update"
 )
 
 // RuntimeInfo combines upstream releases with what is installed.
@@ -21,10 +20,10 @@ type RuntimeInfo struct {
 	Previous  bool
 	Bad       string
 	Blocked   string
-	Remote    *nevr.Release
+	Remote    *echors.Release
 }
 
-// Runtimes lists installed and available nevr-runtime versions. Offline it
+// Runtimes lists installed and available Echo-RS versions. Offline it
 // still returns the installed ones together with the error.
 func (a *App) Runtimes(ctx context.Context) ([]RuntimeInfo, error) {
 	st := a.Store()
@@ -41,7 +40,7 @@ func (a *App) Runtimes(ctx context.Context) ([]RuntimeInfo, error) {
 		order = append(order, tag)
 		return r
 	}
-	rels, err := (&nevr.Client{}).List(ctx)
+	rels, err := (&echors.Client{}).List(ctx)
 	for i := range rels {
 		r := add(rels[i].Tag)
 		r.Remote = &rels[i]
@@ -58,9 +57,9 @@ func (a *App) Runtimes(ctx context.Context) ([]RuntimeInfo, error) {
 	return out, err
 }
 
-// Target returns the release the runtime policy wants: the one nEVR's
+// Target returns the release the runtime policy wants: the one its
 // channel names, or the pinned one.
-func (a *App) Target(ctx context.Context) (nevr.Release, error) {
+func (a *App) Target(ctx context.Context) (echors.Release, error) {
 	return (&update.Updater{}).Target(ctx, a.Policy())
 }
 
@@ -71,16 +70,16 @@ func (a *App) Policy() update.Policy {
 
 // InstallRuntime installs tag (or the policy target when tag is empty) and,
 // with use, makes it current.
-func (a *App) InstallRuntime(ctx context.Context, tag string, use bool) (nevr.Installed, error) {
-	var rel nevr.Release
+func (a *App) InstallRuntime(ctx context.Context, tag string, use bool) (echors.Installed, error) {
+	var rel echors.Release
 	var err error
 	if tag == "" {
 		rel, err = a.Target(ctx)
 	} else {
-		rel, err = (&nevr.Client{}).Find(ctx, tag)
+		rel, err = (&echors.Client{}).Find(ctx, tag)
 	}
 	if err != nil {
-		return nevr.Installed{}, err
+		return echors.Installed{}, err
 	}
 	inst, err := a.Store().Install(ctx, rel)
 	if err != nil {
@@ -99,44 +98,25 @@ func (a *App) EnsureRuntime(ctx context.Context) (string, error) {
 	}
 	inst, err := a.InstallRuntime(ctx, "", true)
 	if err != nil {
-		return "", fmt.Errorf("installing nevr-runtime: %w", err)
+		return "", fmt.Errorf("installing Echo-RS: %w", err)
 	}
 	return inst.Tag, nil
 }
 
-// Channels returns nEVR's channels (name → version), stable first in names.
+// Channels returns Echo-RS's channels (name → version), stable first in names.
 func (a *App) Channels(ctx context.Context) (names []string, versions map[string]string, err error) {
-	versions, err = (&nevr.Client{}).Channels(ctx)
-	return nevr.ChannelNames(versions), versions, err
+	versions, err = (&echors.Client{}).Channels(ctx)
+	return echors.ChannelNames(versions), versions, err
 }
 
-// SetRuntimePolicy saves who updates the runtime and the channel it follows.
-// An empty updater keeps the current one. A channel nEVR's manifest doesn't
-// list is refused (when the manifest can be read); a pin needs evr-docker
-// updating. The servers get it when they are next applied (SelfUpdateEnv).
-func (a *App) SetRuntimePolicy(ctx context.Context, updater, channel, pinned string) error {
-	r := a.Cfg.Runtime
-	if updater != "" {
-		r.Updater = updater
-	}
-	if channel != "" {
-		r.Channel, r.Pinned = nevr.ChannelName(channel), pinned
-	}
-	if r.Channel == "pinned" && r.Updater == hostcfg.UpdaterNevr {
-		if updater != "" {
-			return fmt.Errorf("nEVR can't update itself while the runtime is pinned to %s: pick a channel first", r.Pinned)
-		}
-		r.Updater = hostcfg.UpdaterHost // pinning hands updating to evr-docker
-	}
-	if r.Channel != "pinned" {
-		if names, chs, err := a.Channels(ctx); err == nil {
-			if _, ok := chs[r.Channel]; !ok {
-				return fmt.Errorf("nEVR has no channel %q (it has %s)", r.Channel, strings.Join(names, ", "))
-			}
-		}
+// SetRuntimePolicy saves the channel the servers follow, or the version they
+// are pinned to.
+func (a *App) SetRuntimePolicy(channel, pinned string) error {
+	if channel != "pinned" && !echors.ChannelOK(channel) {
+		return fmt.Errorf("unknown channel %q (use stable, beta or pinned)", channel)
 	}
 	old := a.Cfg.Runtime
-	a.Cfg.Runtime = r
+	a.Cfg.Runtime.Channel, a.Cfg.Runtime.Pinned = channel, pinned
 	if err := a.Save(); err != nil {
 		a.Cfg.Runtime = old
 		return err
@@ -144,40 +124,22 @@ func (a *App) SetRuntimePolicy(ctx context.Context, updater, channel, pinned str
 	return nil
 }
 
-// RuntimePolicyText describes who updates the runtime and from where, for
-// listings ("nEVR updates itself (channel beta, now 6.17.0)").
+// RuntimePolicyText describes what the servers follow, for listings
+// ("channel stable, now 0.8.4").
 func (a *App) RuntimePolicyText(versions map[string]string) string {
 	r := a.Cfg.Runtime
-	from := "channel " + r.Channel
 	if r.Channel == "pinned" {
-		from = "pinned to " + r.Pinned
-	} else if v := versions[r.Channel]; v != "" {
-		from += ", now " + v
+		return "pinned to " + r.Pinned
 	}
-	if r.Updater == hostcfg.UpdaterNevr {
-		return "nEVR updates itself (" + from + ")"
+	if v := versions[r.Channel]; v != "" {
+		return "channel " + r.Channel + ", now " + v
 	}
-	return "evr-docker updates it (" + from + ")"
-}
-
-// SelfUpdateNote warns when nEVR is to update itself but its channel's
-// release can't yet (before nevr.UpdateConfigMin): evr-docker keeps it current
-// until it can.
-func (a *App) SelfUpdateNote(versions map[string]string) string {
-	r := a.Cfg.Runtime
-	if r.Updater != hostcfg.UpdaterNevr {
-		return ""
-	}
-	if v := versions[r.Channel]; v != "" && !nevr.UpdateConfigurable(v) {
-		return fmt.Sprintf("nEVR %s on %s can't be left to update itself yet (that needs %s); evr-docker keeps it current until it can", v, r.Channel, nevr.UpdateConfigMin)
-	}
-	return ""
+	return "channel " + r.Channel
 }
 
 // StayOn keeps the servers on the version tag, as picking a version does in
 // the launcher: tag is installed if it isn't yet and made current, and the
-// policy is pinned to it, so neither the next update check nor nEVR's own
-// update (a pin hands updating to evr-docker) moves the servers away again.
+// policy is pinned to it, so the next update check does not move the servers away again.
 // Picking a channel (`runtime channel NAME`) ends it. The servers get the
 // policy when they are next applied.
 func (a *App) StayOn(ctx context.Context, tag string) error {
@@ -189,11 +151,11 @@ func (a *App) StayOn(ctx context.Context, tag string) error {
 		}
 	}
 	if inst.Bad != "" {
-		return fmt.Errorf("nevr-runtime %s is marked bad: %s (`evr-docker runtime unmark %s` allows it again)", tag, inst.Bad, tag)
+		return fmt.Errorf("Echo-RS %s is marked bad: %s (`evr-docker runtime unmark %s` allows it again)", tag, inst.Bad, tag)
 	}
 	// The pin first: should the switch fail, the next update check still
 	// moves the servers to the version picked, not away from it.
-	if err := a.SetRuntimePolicy(ctx, "", "pinned", tag); err != nil {
+	if err := a.SetRuntimePolicy("pinned", tag); err != nil {
 		return err
 	}
 	return st.Use(tag)
@@ -201,9 +163,7 @@ func (a *App) StayOn(ctx context.Context, tag string) error {
 
 // ApplyRuntime gives the servers a changed runtime policy: idle ones are
 // recreated now and one in a match once its match has ended, waiting up to
-// MatchWait. Apply alone leaves a server in a match for a later apply, and
-// one left on the nevr updater would keep a runtime nEVR updated itself
-// (game.SelfUpdated) instead of the version picked.
+// MatchWait. Apply alone leaves a server in a match for a later apply.
 func (a *App) ApplyRuntime(ctx context.Context, say func(string)) error {
 	if len(a.Cfg.Instances) == 0 {
 		return nil
@@ -245,19 +205,19 @@ func (a *App) ApplyRuntime(ctx context.Context, say func(string)) error {
 	}
 }
 
-// restartIdleOnOtherVersion restarts the game of each idle server that
-// follows current but runs another version while evr-docker updates, so a
+// restartIdleOnOtherVersion restarts each idle server that follows current
+// but runs another version, so a
 // version picked (or a channel's release installed) takes effect now. A
-// server picks up current at each start of its game, which is otherwise only
+// server picks up current at each start of its process, which is otherwise only
 // after its next match; one in a match still switches when the match ends.
 //
 // before has each server's container ID from before Apply: a container it
-// created or recreated starts its game on current anyway, while its status
+// created or recreated starts on current anyway, while its status
 // file may still be the old one's.
 func (a *App) restartIdleOnOtherVersion(ctx context.Context, before map[string]string, say func(string)) error {
 	cur := a.Store().Current()
-	if a.Cfg.Runtime.Updater != hostcfg.UpdaterHost || cur == "" {
-		return nil // nEVR updating: a server may rightly run a newer one it put in place
+	if cur == "" {
+		return nil
 	}
 	servers, err := a.Servers(ctx)
 	if err != nil {
@@ -269,18 +229,18 @@ func (a *App) restartIdleOnOtherVersion(ctx context.Context, before map[string]s
 			continue // stopped, or (re)created just now
 		}
 		if s.State() == "starting" || s.Status.State == status.StateStarting || !s.Status.State.Idle() {
-			continue // its game starts on current anyway, or it is in a match
+			continue // it starts on current anyway, or it is in a match
 		}
 		if rt := a.Cfg.Effective(*in).Runtime; rt != "" && rt != "current" {
 			continue // pinned to its own version
 		}
-		if v := s.Status.RuntimeVersion; v == "" || nevr.SameRelease(v, cur) {
+		if v := s.Status.RuntimeVersion; v == "" || echors.SameRelease(v, cur) {
 			continue
 		}
 		if err := a.Restart(ctx, in.Name, true); err != nil {
 			return fmt.Errorf("%s: %w", in.Name, err)
 		}
-		say(fmt.Sprintf("%s: idle on %s, restarting its game on %s", in.Name, s.Status.RuntimeVersion, cur))
+		say(fmt.Sprintf("%s: idle on %s, restarting on %s", in.Name, s.Status.RuntimeVersion, cur))
 	}
 	return nil
 }
@@ -333,17 +293,17 @@ func (a *App) StayOnPrevious(ctx context.Context) (string, error) {
 }
 
 // Pickable returns the versions the servers can be kept on, newest first
-// (nevr.Pickable of a Runtimes list).
+// (echors.Pickable of a Runtimes list).
 func Pickable(rts []RuntimeInfo) []string {
-	var rels []nevr.Release
-	var installed []nevr.Installed
+	var rels []echors.Release
+	var installed []echors.Installed
 	for _, r := range rts {
 		if r.Remote != nil {
 			rels = append(rels, *r.Remote)
 		}
 		if r.Installed {
-			installed = append(installed, nevr.Installed{Tag: r.Tag, Bad: r.Bad})
+			installed = append(installed, echors.Installed{Tag: r.Tag, Bad: r.Bad})
 		}
 	}
-	return nevr.Pickable(rels, installed)
+	return echors.Pickable(rels, installed)
 }

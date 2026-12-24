@@ -1,11 +1,10 @@
-// Package supervisor runs one Echo VR dedicated server under Wine: it prepares
-// the instance tree, starts the game, follows its log, restarts it after every
-// match and works around the runtime's shutdown hang (nevr-runtime #723).
+// Package supervisor runs one Echo VR game server (Echo-RS): it signs it in to
+// EchoVRCE, starts it, follows its log and status file, restarts it when it
+// ends and moves it to another version once it hosts nobody.
 package supervisor
 
 import (
 	"bufio"
-	"bytes"
 	"context"
 	"errors"
 	"fmt"
@@ -13,97 +12,70 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"sync"
 	"syscall"
 	"time"
 
-	"github.com/marshmallow-mia/Echo-VR-Server-on-Docker/v2/pkg/game"
-	"github.com/marshmallow-mia/Echo-VR-Server-on-Docker/v2/pkg/match"
-	"github.com/marshmallow-mia/Echo-VR-Server-on-Docker/v2/pkg/nevr"
-	"github.com/marshmallow-mia/Echo-VR-Server-on-Docker/v2/pkg/nevr/config"
-	"github.com/marshmallow-mia/Echo-VR-Server-on-Docker/v2/pkg/status"
-	"github.com/marshmallow-mia/Echo-VR-Server-on-Docker/v2/pkg/telemetry"
+	"github.com/marshmallow-mia/Echo-VR-Server-on-Docker/v3/pkg/auth"
+	"github.com/marshmallow-mia/Echo-VR-Server-on-Docker/v3/pkg/echors"
+	"github.com/marshmallow-mia/Echo-VR-Server-on-Docker/v3/pkg/match"
+	"github.com/marshmallow-mia/Echo-VR-Server-on-Docker/v3/pkg/status"
 )
 
 // ReadyMarker starts the line printed once the server is registered; the
 // Pterodactyl egg uses it as its "done" string.
 const ReadyMarker = "[evr] READY"
 
+// Backends.
+const (
+	BackendEchoVRCE = "echovrce" // EchoVRCE's matchmaker
+	BackendBuiltin  = "builtin"  // Echo-RS's own login and matchmaking, for a LAN or a test
+)
+
+// Reasons a server doesn't run (status.Status.Reason).
+const (
+	ReasonConfig       = "invalid_config"
+	ReasonRegistration = "registration_failed"
+	ReasonSignIn       = "sign_in"
+)
+
 // Options configure a supervisor. Zero durations take the defaults.
 type Options struct {
 	Instance string
-	// GameDir is the shared game tree, NevrDir holds one directory per runtime
-	// tag plus a "current" symlink. Runtime is a tag or "current".
-	GameDir, NevrDir, Runtime string
-	// Home is the instance's writable directory: farm root, prefix, status.
+	// StoreDir holds one directory per Echo-RS version plus a "current"
+	// symlink (echors.Store); Runtime is a tag or "current". BundledDir is the
+	// image's own copy, laid out the same, used when the store has none.
+	StoreDir, BundledDir, Runtime string
+	// Home is the instance's writable directory.
 	Home string
-	// PrefixTemplate is copied into the Wine prefix on first start.
-	PrefixTemplate string
-	Port, HTTPPort int
-	PublisherLock  string
-	// ConfigYAML is the config for a one-file runtime (5.x), written to
-	// _local/config.yaml. ConfigYAMLRoot is the one for a two-file runtime
-	// (v6.0.0 on), written to the nEVR root; when it is nil, RootConfigErr says
-	// why such a runtime cannot start with these settings.
-	// ConfigErr, with ConfigYAML nil, says why a one-file runtime cannot start.
-	ConfigYAML     []byte
-	ConfigErr      string
-	ConfigYAMLRoot []byte
-	RootConfigErr  string
-	// DeviceCode: no password is set, so a two-file runtime signs in by a code
-	// the host approves (nevr-runtime v6.9.0 on, DeviceCodeMin); older ones
-	// are not started.
-	DeviceCode bool
-	// Updater says who keeps a two-file runtime from v6.17.0 on current:
-	// nevr.UpdaterNevr lets it update itself to UpdateChannel's release;
-	// anything else (nevr.UpdaterHost, the default) turns its own update off
-	// (-no-update, update.enabled false) and clears what it staged, so the
-	// store's release is the one that runs.
-	Updater       string
-	UpdateChannel string
-	// User is the Wine prefix's user, whose AppData holds the nEVR root; default
-	// $USER, else "container".
-	User         string
-	Wine         string   // default "wine"
-	ExtraArgs    []string // appended to the game's command line
-	DeviceLinked bool     // signs in with _local/.credentials.json instead of a password
-	Env          []string // added to the game's environment
+	Port int
+
+	Backend      string // default BackendEchoVRCE
+	Upstream     string // another matchmaker URL than EchoVRCE's
+	Regions      []string
+	Guilds       []string
+	TickRate     int  // frames a second; default 120
+	AllocateOnly bool // stay out of public matchmaking
+	ExtraArgs    []string
+
+	Auth *auth.Client // signs the server in; default the public backend
 
 	RegisterTimeout time.Duration // start → registered; default 180s
-	TeardownGrace   time.Duration // after "CTRL+C teardown complete"; default 3s
-	ShutdownGrace   time.Duration // after "Graceful shutdown …"; default 10s
 	StopTimeout     time.Duration // Ctrl+C → hard kill; default 25s
 	Heartbeat       time.Duration // status rewrite interval; default 15s
-	MatchPoll       time.Duration // /session poll interval in a match; default 2s
-	// LivePoll is how often /session is asked for live.json, the map's
-	// positions, between MatchPoll rounds; default 200ms, negative = no live.json.
-	LivePoll time.Duration
+	Poll            time.Duration // how often the status file and the store are read; default 2s
+	SignInPoll      time.Duration // how often an unapproved code is asked about; default 3s
 
-	// TelemetryAddr is where the local telemetry ingest listens (default
-	// 127.0.0.1:6730); TelemetryRate is the -telemetry-rate the game gets when
-	// the instance has telemetry on (default 10 a second). TelemetryDump keeps
-	// the raw stream in <home>/telemetry-dump (for development).
-	// TelemetryPlays feeds the stream's player stat events (stun, save, …)
-	// into the play-by-play; off because nevr-runtime 6.16.4 reads most of
-	// them wrong (11 stuns in /session, 2 in the stream), so the play-by-play
-	// comes from /session's counters. Turn it on to check a fixed runtime.
-	TelemetryAddr  string
-	TelemetryRate  int
-	TelemetryDump  bool
-	TelemetryPlays bool
-
-	// Console receives the supervisor's own lines and the game lines Filter keeps.
+	// Console receives the supervisor's own lines and the server lines Filter keeps.
 	Console io.Writer
-	// Filter decides which game lines reach Console; nil uses DefaultFilter.
-	Filter func(line string) bool
-	// Commands, when set, is read for console commands (status, restart, api, help).
+	Filter  func(line string) bool // nil uses DefaultFilter
+	// Commands, when set, is read for console commands.
 	Commands io.Reader
 	// ControlFile, when set, is polled for one-shot commands written by host
 	// tools ("restart"); it is removed after reading.
 	ControlFile string
-	// OnEvent is called for every parsed event (metrics, notifications).
-	OnEvent func(Event, status.Status)
 }
 
 func (o *Options) defaults() {
@@ -113,29 +85,21 @@ func (o *Options) defaults() {
 		}
 	}
 	set(&o.RegisterTimeout, 180*time.Second)
-	set(&o.TeardownGrace, 3*time.Second)
-	set(&o.ShutdownGrace, 10*time.Second)
 	set(&o.StopTimeout, 25*time.Second)
 	set(&o.Heartbeat, 15*time.Second)
-	set(&o.MatchPoll, 2*time.Second)
-	set(&o.LivePoll, 200*time.Millisecond)
-	if o.TelemetryAddr == "" {
-		o.TelemetryAddr = "127.0.0.1:6730"
-	}
-	if o.TelemetryRate == 0 {
-		o.TelemetryRate = 10
-	}
-	if o.Wine == "" {
-		o.Wine = "wine"
-	}
-	if o.User == "" {
-		o.User = os.Getenv("USER")
-	}
-	if o.User == "" {
-		o.User = "container"
-	}
+	set(&o.Poll, 2*time.Second)
+	set(&o.SignInPoll, 3*time.Second)
 	if o.Runtime == "" {
-		o.Runtime = "current"
+		o.Runtime = echors.CurrentLink
+	}
+	if o.Backend == "" {
+		o.Backend = BackendEchoVRCE
+	}
+	if o.TickRate == 0 {
+		o.TickRate = 120
+	}
+	if o.Auth == nil {
+		o.Auth = &auth.Client{HTTPURI: auth.DefaultHTTPURI}
 	}
 	if o.Console == nil {
 		o.Console = os.Stdout
@@ -145,16 +109,6 @@ func (o *Options) defaults() {
 	}
 }
 
-// DefaultFilter hides the runtime's high-volume diagnostic lines.
-func DefaultFilter(line string) bool {
-	for _, noisy := range []string{"[NEVR.SOCIAL]", "server->game", "game->server", "hook_liveness", "[NEVR.LOGFILTER] health", "NSUSER] saved", "[NEVR.SELFCHECK]", "[NEVR.AUTH] poll #"} {
-		if strings.Contains(line, noisy) {
-			return false
-		}
-	}
-	return true
-}
-
 // Supervisor runs the restart loop for one instance.
 type Supervisor struct {
 	o Options
@@ -162,38 +116,32 @@ type Supervisor struct {
 	mu      sync.Mutex
 	st      status.Status
 	proc    *os.Process
+	stdin   io.Writer
+	drained bool // the running server was told to end once it is empty
 	restart chan struct{}
-	notes   chan match.Note // log lines for the match tracker
-	tele    *telemetry.Ingest
-	latest  *telemetry.Latest // the stream's newest positions (the lobby's live map)
+	out     sync.Mutex
 }
 
 // New validates opts and returns a supervisor.
 func New(o Options) (*Supervisor, error) {
 	o.defaults()
-	if o.Instance == "" || o.GameDir == "" || o.NevrDir == "" || o.Home == "" {
-		return nil, errors.New("supervisor: instance, game dir, nevr dir and home are required")
+	if o.Instance == "" || o.Home == "" || (o.StoreDir == "" && o.BundledDir == "") {
+		return nil, errors.New("supervisor: instance, home and a directory with Echo-RS are required")
 	}
 	if o.Port == 0 {
 		return nil, errors.New("supervisor: a game port is required")
 	}
+	if o.Backend != BackendEchoVRCE && o.Backend != BackendBuiltin {
+		return nil, fmt.Errorf("supervisor: unknown backend %q", o.Backend)
+	}
 	return &Supervisor{
 		o:       o,
-		st:      status.Status{Instance: o.Instance, Port: o.Port, HTTPPort: o.HTTPPort, State: status.StateStopped},
+		st:      status.Status{Instance: o.Instance, Port: o.Port, State: status.StateStopped},
 		restart: make(chan struct{}, 1),
-		notes:   make(chan match.Note, 512),
-		tele:    &telemetry.Ingest{Addr: o.TelemetryAddr},
-		latest:  &telemetry.Latest{},
 	}, nil
 }
 
-// Paths inside Home.
-func (s *Supervisor) root() string   { return filepath.Join(s.o.Home, "root") }
-func (s *Supervisor) prefix() string { return filepath.Join(s.o.Home, ".wine") }
-
-// NevrRoot is the instance's nEVR root inside its Wine prefix (two-file runtimes).
-func (s *Supervisor) NevrRoot() string   { return game.NevrRoot(s.prefix(), s.o.User) }
-func (s *Supervisor) statusPath() string { return filepath.Join(s.o.Home, status.FileName) }
+func (s *Supervisor) serverStatusPath() string { return filepath.Join(s.o.Home, "echo-rs-status.json") }
 
 // Status returns a copy of the current status.
 func (s *Supervisor) Status() status.Status {
@@ -204,23 +152,26 @@ func (s *Supervisor) Status() status.Status {
 
 func (s *Supervisor) update(f func(*status.Status)) {
 	s.mu.Lock()
+	defer s.mu.Unlock()
 	prev := s.st.State
 	f(&s.st)
 	if s.st.State != prev {
 		s.st.Since = time.Now().UTC()
 	}
-	st := s.st
-	s.mu.Unlock()
-	if err := status.Write(s.statusPath(), st); err != nil {
+	if err := status.Write(filepath.Join(s.o.Home, status.FileName), s.st); err != nil {
 		s.logf("cannot write status: %v", err)
 	}
 }
 
-func (s *Supervisor) logf(format string, args ...any) {
-	fmt.Fprintf(s.o.Console, "[evr] "+format+"\n", args...)
+func (s *Supervisor) logf(format string, args ...any) { s.print(fmt.Sprintf("[evr] "+format, args...)) }
+
+func (s *Supervisor) print(line string) {
+	s.out.Lock()
+	defer s.out.Unlock()
+	fmt.Fprintln(s.o.Console, line)
 }
 
-// Run blocks until ctx is cancelled, restarting the game as needed.
+// Run blocks until ctx is cancelled, restarting the server as needed.
 func (s *Supervisor) Run(ctx context.Context) error {
 	if s.o.Commands != nil {
 		go s.readCommands(ctx)
@@ -229,181 +180,233 @@ func (s *Supervisor) Run(ctx context.Context) error {
 		go s.watchControl(ctx)
 	}
 	go s.heartbeat(ctx)
-	go s.matchLoop(ctx)
-	go s.serveTelemetry(ctx)
+	// A match.json left active by a container that went away is over.
+	if m, err := match.ReadMatch(s.o.Home); err == nil && m.Active {
+		m.Active, m.EndedAt = false, m.UpdatedAt
+		_ = match.WriteMatch(s.o.Home, m)
+	}
 	backoff := 5 * time.Second
 	for ctx.Err() == nil {
+		if err := s.signIn(ctx); err != nil {
+			if ctx.Err() != nil {
+				break
+			}
+			s.fail(status.StateBackoff, ReasonSignIn, err.Error(), backoff)
+			s.wait(ctx, backoff)
+			backoff = min(backoff*2, 5*time.Minute)
+			continue
+		}
 		started := time.Now()
 		res := s.runOnce(ctx)
 		if ctx.Err() != nil {
 			break
 		}
-		code := res.exitCode
 		s.update(func(st *status.Status) {
-			st.LastExitCode = &code
-			st.PID = 0
-			st.Session, st.GameType, st.Map = "", "", ""
+			st.LastExitCode, st.PID = &res.code, 0
+			st.Session, st.GameType, st.Map, st.Players = "", "", "", 0
 			st.ServerDB, st.ServerDBSince, st.ServerDBReconnects = "", time.Time{}, 0
-			e := status.Exit{At: time.Now().UTC(), Code: code, Clean: res.clean, Uptime: int(time.Since(started).Seconds())}
+			e := status.Exit{At: time.Now().UTC(), Code: res.code, Clean: res.clean, Uptime: int(time.Since(started).Seconds())}
 			if !res.clean {
-				e.Reason = orDefault(res.detail, orDefault(string(res.reason), "unexpected exit"))
+				e.Reason = res.detail
 			}
 			st.AddExit(e)
 		})
-		var wait time.Duration
-		switch {
-		case res.clean:
-			s.logf("game process ended (code %d); starting a new one", code)
-			backoff = 5 * time.Second
-		case res.reason != ReasonNone && !res.reason.Retryable():
-			wait = 10 * time.Minute
-			s.logf("server stopped: %s — %s. Fix the settings and restart; retrying in %s", res.reason, res.detail, wait)
-			s.update(func(st *status.Status) {
-				st.State, st.Reason, st.LastError, st.NextStart = status.StateFailed, string(res.reason), res.detail, time.Now().Add(wait).UTC()
-			})
-		default:
-			wait = backoff
-			backoff = min(backoff*2, 5*time.Minute)
-			s.logf("server exited (code %d, %s); restarting in %s", code, orDefault(string(res.reason), "unexpected exit"), wait)
-			s.update(func(st *status.Status) {
-				st.State, st.Reason, st.LastError, st.NextStart = status.StateBackoff, string(res.reason), res.detail, time.Now().Add(wait).UTC()
-			})
-		}
 		if res.registered {
 			backoff = 5 * time.Second
 		}
-		if wait > 0 {
-			select {
-			case <-ctx.Done():
-			case <-time.After(wait):
-			case <-s.restart:
+		switch {
+		case res.clean:
+			s.logf("the server ended (code %d); starting it again", res.code)
+		case res.reason == ReasonSignIn:
+			s.logf("EchoVRCE no longer takes this server's sign-in; it needs a new code")
+		default:
+			w := backoff
+			backoff = min(backoff*2, 5*time.Minute)
+			s.logf("the server stopped (code %d): %s; starting it again in %s", res.code, res.detail, w)
+			state := status.StateBackoff
+			if res.reason == ReasonConfig {
+				state = status.StateFailed
 			}
+			s.fail(state, res.reason, res.detail, w)
+			s.wait(ctx, w)
 		}
 		s.update(func(st *status.Status) { st.Restarts++ })
 	}
-	s.update(func(st *status.Status) { st.State, st.PID, st.NextStart = status.StateStopped, 0, time.Time{} })
+	s.update(func(st *status.Status) {
+		st.State, st.PID, st.NextStart, st.SignInURL, st.SignInExpires = status.StateStopped, 0, time.Time{}, "", time.Time{}
+	})
 	s.logf("stopped")
 	return nil
 }
 
+func (s *Supervisor) fail(state status.State, reason, detail string, wait time.Duration) {
+	s.update(func(st *status.Status) {
+		st.State, st.Reason, st.LastError, st.NextStart = state, reason, detail, time.Now().Add(wait).UTC()
+		st.SignInURL, st.SignInExpires = "", time.Time{}
+	})
+}
+
+func (s *Supervisor) wait(ctx context.Context, d time.Duration) {
+	select {
+	case <-ctx.Done():
+	case <-time.After(d):
+	case <-s.restart:
+	}
+}
+
+// signIn makes sure the account file holds a sign-in: the one it has, one nEVR
+// left behind, or a new one from a code the host approves. It waits for the
+// approval as long as it takes, with a new code whenever one runs out.
+func (s *Supervisor) signIn(ctx context.Context) error {
+	if s.o.Backend != BackendEchoVRCE {
+		return nil
+	}
+	if a, err := auth.ReadAccount(s.o.Home); err == nil && a.RefreshToken != "" {
+		s.update(func(st *status.Status) { st.Account = a.Username })
+		return nil
+	} else if errors.Is(err, os.ErrNotExist) {
+		if a, ok := auth.FromNevr(s.o.Home); ok {
+			s.logf("taking over the sign-in this server had with nEVR")
+			return s.keep(a)
+		}
+	}
+	for {
+		code, err := s.o.Auth.RequestDevice(ctx)
+		if err != nil {
+			return fmt.Errorf("asking EchoVRCE for a sign-in code: %w", err)
+		}
+		expires := code.Expires.UTC()
+		s.update(func(st *status.Status) {
+			st.State, st.SignInURL, st.SignInExpires, st.Reason, st.LastError, st.NextStart = status.StateAwaitingApproval, code.URL(), expires, "", "", time.Time{}
+		})
+		s.logf("approve this server: open %s and sign in with the host account by %s UTC (a new code follows if this one runs out)", code.URL(), expires.Format("15:04"))
+		wctx, cancel := context.WithDeadline(ctx, code.Expires)
+		linked, err := s.o.Auth.WaitDevice(wctx, code, s.o.SignInPoll)
+		cancel()
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
+		if errors.Is(err, auth.ErrDeviceExpired) || errors.Is(err, context.DeadlineExceeded) {
+			continue
+		}
+		if err != nil {
+			return fmt.Errorf("waiting for the sign-in code's approval: %w", err)
+		}
+		a := auth.Account{RefreshToken: linked.Session.RefreshToken, Username: linked.Session.Username}
+		if id, err := s.o.Auth.DiscordID(ctx, linked.Session); err == nil {
+			a.DiscordID = id
+		}
+		s.logf("signed in as %s", a.Username)
+		return s.keep(a)
+	}
+}
+
+func (s *Supervisor) keep(a auth.Account) error {
+	if s.o.Auth.HTTPURI != auth.DefaultHTTPURI {
+		a.API = strings.TrimRight(s.o.Auth.HTTPURI, "/") + "/v2"
+		a.HTTPKey = s.o.Auth.HTTPKey
+		if a.HTTPKey == "" {
+			a.HTTPKey = auth.DefaultHTTPKey
+		}
+	}
+	if err := auth.WriteAccount(s.o.Home, a); err != nil {
+		return fmt.Errorf("keeping the sign-in: %w", err)
+	}
+	s.update(func(st *status.Status) {
+		st.State, st.Account, st.SignInURL, st.SignInExpires = status.StateStarting, a.Username, "", time.Time{}
+	})
+	return nil
+}
+
+// resolve returns the server to run; "current" is read again every time, so a
+// switched version is noticed.
+func (s *Supervisor) resolve() (bin, version string, err error) {
+	for _, dir := range []string{s.o.StoreDir, s.o.BundledDir} {
+		if dir == "" {
+			continue
+		}
+		real, err := filepath.EvalSymlinks(filepath.Join(dir, s.o.Runtime))
+		if err != nil {
+			continue
+		}
+		bin := filepath.Join(real, echors.BinaryName)
+		if _, err := os.Stat(bin); err == nil {
+			return bin, filepath.Base(real), nil
+		}
+	}
+	return "", "", fmt.Errorf("Echo-RS %s is not installed", s.o.Runtime)
+}
+
+func (s *Supervisor) args() []string {
+	home := func(p string) string { return filepath.Join(s.o.Home, p) }
+	a := []string{
+		"--bind", "127.0.0.1:7777", "--data-dir", home("server-data"), "--status-file", s.serverStatusPath(),
+		"--udp-port", strconv.Itoa(s.o.Port), "--frame-hz", strconv.Itoa(s.o.TickRate), "--no-upnp",
+		"--log", "info,echo_rust_server::engine=debug",
+	}
+	if s.o.Backend == BackendBuiltin {
+		// Its own matchmaking needs a lobby beside the match: the next port too.
+		a = append(a, "--backend", "builtin", "--min-idle", "2", "--max-instances", "2")
+	} else {
+		// One game server on the one port this instance has.
+		a = append(a, "--backend", "nakama", "--account-file", home(auth.AccountFile), "--min-idle", "1", "--max-instances", "1")
+		if s.o.Upstream != "" {
+			a = append(a, "--upstream", s.o.Upstream)
+		}
+		if len(s.o.Regions) > 0 {
+			a = append(a, "--region", strings.Join(s.o.Regions, ","))
+		}
+		if len(s.o.Guilds) > 0 {
+			a = append(a, "--guilds", strings.Join(s.o.Guilds, ","))
+		}
+		if s.o.AllocateOnly {
+			a = append(a, "--allocate-only")
+		}
+	}
+	return append(a, s.o.ExtraArgs...)
+}
+
 type result struct {
-	exitCode   int
-	clean      bool // ended normally (session over or shut down on request)
+	code       int
+	clean      bool // ended because it was asked to
 	registered bool
-	reason     Reason
+	reason     string
 	detail     string
 }
 
 func (s *Supervisor) runOnce(ctx context.Context) result {
-	dll, version, err := s.resolveRuntime()
+	bin, version, err := s.resolve()
 	if err != nil {
-		return result{exitCode: -1, reason: ReasonInvalidConfig, detail: err.Error()}
+		return result{code: -1, reason: ReasonConfig, detail: err.Error()}
 	}
-	runtimeDir := filepath.Dir(dll)
-	twoFile := game.HasRuntime(runtimeDir)
-	if twoFile && s.o.ConfigYAMLRoot == nil {
-		return result{exitCode: -1, reason: ReasonInvalidConfig, detail: fmt.Sprintf("nevr-runtime %s: %s", version, s.o.RootConfigErr)}
-	}
-	if !twoFile && s.o.ConfigYAML == nil && s.o.ConfigErr != "" {
-		return result{exitCode: -1, reason: ReasonInvalidConfig, detail: fmt.Sprintf("nevr-runtime %s: %s", version, s.o.ConfigErr)}
-	}
-	if twoFile && s.o.DeviceCode {
-		if v, err := nevr.ParseVersion(version); err == nil && v.Less(nevr.DeviceCodeMin) {
-			return result{exitCode: -1, reason: ReasonInvalidConfig, detail: fmt.Sprintf("nevr-runtime %s: %v", version, config.ErrRootNeedsPassword)}
-		}
-	}
-	farm := game.Farm{GameDir: s.o.GameDir, Root: s.root(), RuntimeDLL: dll, Port: s.o.Port, PublisherLock: s.o.PublisherLock, ConfigYAML: s.o.ConfigYAML}
-	if twoFile {
-		// The runtime never reads _local/config.yaml, and it would copy one into
-		// a root that has none; the root gets its own below.
-		farm.ConfigYAML = nil
-		if err := os.Remove(filepath.Join(s.root(), "_local", "config.yaml")); err != nil && !os.IsNotExist(err) {
-			return result{exitCode: -1, reason: ReasonInvalidConfig, detail: "preparing instance: " + err.Error()}
-		}
-	}
-	if err := farm.Build(); err != nil {
-		return result{exitCode: -1, reason: ReasonInvalidConfig, detail: "preparing instance: " + err.Error()}
-	}
-	if err := s.seedPrefix(); err != nil {
-		return result{exitCode: -1, reason: ReasonOther, detail: "preparing Wine prefix: " + err.Error()}
-	}
-	api := s.applyAPISetting()
-	rootYAML, tele := s.o.ConfigYAMLRoot, false
-	if twoFile && match.LoadSettings(s.o.Home).TelemetryOn() {
-		rootYAML, tele = withTelemetry(rootYAML, s.tele.URI(), s.tele.NewToken())
-	}
-	upd := s.selfUpdateFor(twoFile, version)
-	if twoFile {
-		rootYAML, _ = withUpdate(rootYAML, upd)
-		root := game.Root{Dir: s.NevrRoot(), RuntimeDLL: filepath.Join(runtimeDir, game.RuntimeName), ConfigYAML: rootYAML,
-			LegacyCredentials: filepath.Join(s.root(), "_local", game.CredentialsName), ClearUpdate: upd.applies && !upd.nevr}
-		if have, keep := keepRuntime(upd, s.NevrRoot(), version); keep {
-			root.KeepRuntime = true
-			s.logf("nevr-runtime %s keeps itself current (channel %s): its runtime %s stays in place", version, upd.channel, have)
-		}
-		if err := root.Prepare(); err != nil {
-			return result{exitCode: -1, reason: ReasonInvalidConfig, detail: "preparing the nEVR root: " + err.Error()}
-		}
-		// The runtime keeps every run's log (a new one after each match).
-		c, r, err := game.PruneLogs(filepath.Join(s.NevrRoot(), "logs"), time.Now())
-		if c+r > 0 {
-			s.logf("logs: compressed %d, removed %d (keeps %d days, at most %d MB)", c, r, int(game.LogKeep.Hours()/24), game.LogMaxBytes>>20)
-		}
-		if err != nil {
-			s.logf("logs: %v", err)
-		}
-	}
-
-	args := []string{"./" + game.ExeName, "-server", "-headless", "-noovr", "-no-console", "-nosymbollookup", "-port", fmt.Sprint(s.o.Port)}
-	if s.o.HTTPPort != 0 {
-		args = append(args, "-httpport", fmt.Sprint(s.o.HTTPPort))
-	}
-	if tele {
-		args = append(args, "-telemetry-rate", fmt.Sprint(s.o.TelemetryRate))
-	}
-	args = append(args, upd.args()...)
-	args = append(args, s.o.ExtraArgs...)
-	cmd := exec.Command(s.o.Wine, args...)
-	cmd.Dir = farm.ExeDir()
-	cmd.Env = append(os.Environ(), "WINEPREFIX="+s.prefix(), "WINEDEBUG=-all", "WINEDLLOVERRIDES=mscoree,mshtml=")
-	cmd.Env = append(cmd.Env, s.o.Env...)
+	_ = os.Remove(s.serverStatusPath()) // the last run's
+	cmd := exec.Command(bin, s.args()...)
+	cmd.Dir = s.o.Home
+	cmd.Env = append(os.Environ(), "NO_COLOR=1")
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
-	// A real pipe, so Wait does not block on wineserver, which inherits the
-	// write end and outlives the game.
+	stdin, err := cmd.StdinPipe()
+	if err != nil {
+		return result{code: -1, detail: err.Error()}
+	}
 	pr, pw, err := os.Pipe()
 	if err != nil {
-		return result{exitCode: -1, reason: ReasonOther, detail: err.Error()}
+		return result{code: -1, detail: err.Error()}
 	}
 	defer pr.Close()
 	cmd.Stdout, cmd.Stderr = pw, pw
 	err = cmd.Start()
 	pw.Close()
 	if err != nil {
-		return result{exitCode: -1, reason: ReasonOther, detail: "starting wine: " + err.Error()}
+		return result{code: -1, reason: ReasonConfig, detail: "starting Echo-RS: " + err.Error()}
 	}
 	s.mu.Lock()
-	s.proc = cmd.Process
+	s.proc, s.stdin, s.drained = cmd.Process, stdin, false
 	s.mu.Unlock()
-	s.logf("starting %s on port %d (runtime %s)", s.o.Instance, s.o.Port, version)
+	s.logf("starting %s on port %d (Echo-RS %s)", s.o.Instance, s.o.Port, version)
 	s.update(func(st *status.Status) {
 		st.State, st.PID, st.RuntimeVersion, st.Reason, st.LastError, st.NextStart = status.StateStarting, cmd.Process.Pid, version, "", "", time.Time{}
-		st.SessionAPI, st.SessionAPINext, st.HTTPPort, st.GameType, st.Map = status.OnOff(api), "", s.o.HTTPPort, "", ""
-		st.Telemetry = status.OnOff(tele)
 	})
 
-	exited := make(chan int, 1)
-	go func() {
-		err := cmd.Wait()
-		code := 0
-		if err != nil {
-			code = -1
-			var ee *exec.ExitError
-			if errors.As(err, &ee) {
-				code = ee.ExitCode()
-			}
-		}
-		exited <- code
-	}()
 	lines := make(chan string, 256)
 	go func() {
 		sc := bufio.NewScanner(pr)
@@ -413,27 +416,34 @@ func (s *Supervisor) runOnce(ctx context.Context) result {
 		}
 		close(lines)
 	}()
+	exited := make(chan int, 1)
+	go func() {
+		_ = cmd.Wait()
+		exited <- cmd.ProcessState.ExitCode()
+	}()
 
 	var res result
+	var last string // the last warning or error, to say why it ended
+	line := func(raw string) {
+		ev := parse(raw)
+		if s.o.Filter(raw) {
+			s.print(Clean(raw))
+		}
+		if ev.level == "ERROR" || ev.level == "WARN" || strings.HasPrefix(ev.text, "Error:") {
+			last = ev.text
+		}
+		s.handle(ev, &res)
+	}
 	register := time.NewTimer(s.o.RegisterTimeout)
 	defer register.Stop()
-	killTimer := time.NewTimer(time.Hour)
-	killTimer.Stop()
-	defer killTimer.Stop()
-	var killDeadline time.Time
-	stopping := false
-	killGroup := func(why string) {
-		s.logf("%s; killing the game process", why)
-		_ = syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL)
-	}
-	// scheduleKill keeps the earliest deadline asked for.
-	scheduleKill := func(d time.Duration) {
-		if at := time.Now().Add(d); killDeadline.IsZero() || at.Before(killDeadline) {
-			killDeadline = at
-			killTimer.Reset(d)
-		}
-	}
-	ctxDone := ctx.Done()
+	kill := time.NewTimer(time.Hour)
+	kill.Stop()
+	defer kill.Stop()
+	poll := time.NewTicker(s.o.Poll)
+	defer poll.Stop()
+	var tr match.Tracker
+	defer func() { s.finish(&tr) }()
+	done := ctx.Done()
 	for {
 		select {
 		case raw, ok := <-lines:
@@ -441,239 +451,180 @@ func (s *Supervisor) runOnce(ctx context.Context) result {
 				lines = nil
 				continue
 			}
-			ev := Parse(raw)
-			if ev.Kind == KindNone {
-				if s.o.Filter(ev.Line) {
-					fmt.Fprintln(s.o.Console, raw)
-				}
-				continue
-			}
-			if ev.Kind != KindSignInCode { // the handler prints the link instead of the JSON
-				fmt.Fprintln(s.o.Console, raw)
-			}
-			s.handle(ev, &res, register, scheduleKill, killGroup)
+			line(raw)
+		case <-poll.C:
+			s.follow(&tr)
+			s.switchVersion(version)
 		case <-register.C:
-			if !res.registered {
-				res.reason, res.detail = ReasonRegistration, fmt.Sprintf("not registered within %s", s.o.RegisterTimeout)
-				killGroup(res.detail)
+			if !res.registered && done != nil {
+				res.reason, res.detail = ReasonRegistration, fmt.Sprintf("EchoVRCE did not take the registration within %s", s.o.RegisterTimeout)
+				_ = cmd.Process.Signal(syscall.SIGINT)
+				kill.Reset(s.o.StopTimeout)
 			}
-		case <-killTimer.C:
-			if stopping {
-				killGroup("the server did not exit after Ctrl+C")
-			} else {
-				killGroup("the game did not exit after shutting down (nevr-runtime #723)")
-			}
-		case <-ctxDone:
-			ctxDone = nil
-			stopping = true
+		case <-done:
+			done = nil
 			s.update(func(st *status.Status) { st.State = status.StateStopping })
-			s.logf("stopping: sending Ctrl+C to the game")
+			s.logf("stopping the server")
 			_ = cmd.Process.Signal(syscall.SIGINT)
-			scheduleKill(s.o.StopTimeout)
-		case code := <-exited:
-			drain := time.After(time.Second) // what is left; wineserver may hold the pipe open
-		loop:
-			for lines != nil {
+			kill.Reset(s.o.StopTimeout)
+		case <-kill.C:
+			s.logf("the server did not stop within %s; killing it", s.o.StopTimeout)
+			_ = syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL)
+		case res.code = <-exited:
+			for drain := time.After(time.Second); lines != nil; {
 				select {
 				case raw, ok := <-lines:
 					if !ok {
-						break loop
+						lines = nil
+						continue
 					}
-					if ev := Parse(raw); ev.Kind != KindNone {
-						fmt.Fprintln(s.o.Console, raw)
-						s.handle(ev, &res, register, scheduleKill, func(string) {})
-					}
+					line(raw)
 				case <-drain:
-					break loop
+					lines = nil
 				}
 			}
-			_ = syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL) // leftover wine helpers
-			s.wineserverKill()
 			s.mu.Lock()
-			s.proc = nil
+			s.proc, s.stdin = nil, nil
 			s.mu.Unlock()
-			res.exitCode = code
-			if res.reason == ReasonNone && !stopping {
-				if r, d := exitReason(code); r != ReasonNone {
-					res.reason, res.detail, res.clean = r, d, false
+			if res.reason == ReasonSignIn {
+				if err := auth.Forget(s.o.Home); err != nil {
+					s.logf("cannot drop the old sign-in: %v", err)
 				}
+				return res
 			}
-			if stopping || (res.reason == ReasonNone && (res.clean || code == 0)) {
-				res.clean = true
+			res.clean = res.reason == "" && res.code == 0
+			if !res.clean && res.detail == "" {
+				if res.detail = last; last == "" {
+					res.detail = "it ended unexpectedly"
+				}
 			}
 			return res
 		}
 	}
 }
 
-func (s *Supervisor) handle(ev Event, res *result, register *time.Timer, scheduleKill func(time.Duration), killGroup func(string)) {
-	switch ev.Kind {
-	case KindRuntimeVersion:
-		s.update(func(st *status.Status) { st.RuntimeVersion = ev.Version })
-	case KindBound:
-		if ev.Port != s.o.Port {
-			res.reason, res.detail = ReasonInvalidConfig, fmt.Sprintf("game bound UDP port %d instead of %d", ev.Port, s.o.Port)
-			killGroup(res.detail)
+func (s *Supervisor) handle(ev event, res *result) {
+	switch ev.kind {
+	case kindRegistered:
+		if ev.port != s.o.Port && ev.port != 0 {
+			return // the built-in backend's second game server
 		}
-	case KindSignInCode:
-		// Waiting for the host is not a registration that hangs.
-		register.Stop()
-		expires := time.Now().Add(time.Duration(ev.Expires) * time.Second).UTC()
-		s.update(func(st *status.Status) {
-			st.State, st.SignInURL, st.SignInExpires = status.StateAwaitingApproval, ev.URL, expires
-		})
-		s.logf("approve this server: open %s and sign in with the host account by %s UTC (a new code follows if this one runs out)", ev.URL, expires.Format("15:04"))
-	case KindSignInEnded:
-		s.update(func(st *status.Status) {
-			if st.State == status.StateAwaitingApproval {
-				st.State = status.StateStarting
-			}
-			st.SignInURL, st.SignInExpires = "", time.Time{}
-		})
-		if ev.OK {
-			register.Reset(s.o.RegisterTimeout)
-		}
-	case KindRegistered:
+		again := res.registered
 		res.registered = true
-		register.Stop()
 		s.update(func(st *status.Status) {
-			st.State, st.PublicIP, st.Registrations, st.Reason, st.LastError = status.StateRegistered, ev.IP, st.Registrations+1, "", ""
-		})
-		s.logf("%s registered as %s:%d", strings.TrimPrefix(ReadyMarker, "[evr] "), ev.IP, ev.Port)
-	case KindSessionStart:
-		s.update(func(st *status.Status) {
-			st.State, st.Session, st.SessionsTotal = status.StateInSession, ev.Session, st.SessionsTotal+1
-		})
-	case KindGameType:
-		s.update(func(st *status.Status) { st.GameType = ev.GameType })
-	case KindLevel:
-		s.update(func(st *status.Status) { st.GameType, st.Map = ev.GameType, ev.Level })
-	case KindHTTPPort:
-		s.update(func(st *status.Status) { st.HTTPPort = ev.Port })
-	case KindPhase, KindTeam, KindSpawn, KindDisconnect, KindPingStats, KindPeerGone:
-		if n, ok := ev.Note(); ok {
-			s.note(n)
-		}
-	case KindServerDB:
-		s.update(func(st *status.Status) {
-			want := map[bool]string{true: "connected", false: "disconnected"}[ev.OK]
-			if st.ServerDB != want {
-				st.ServerDB, st.ServerDBSince = want, time.Now().UTC()
+			if st.State == status.StateStarting {
+				st.State = status.StateRegistered
 			}
-			st.ServerDBReconnects = ev.Count
-		})
-	case KindServerID:
-		s.update(func(st *status.Status) { st.ServerID = ev.ServerID })
-	case KindCrashRecovered:
-		s.update(func(st *status.Status) { st.CrashRecoveries++ })
-	case KindSessionEnd:
-		res.clean = true
-		s.update(func(st *status.Status) { st.State = status.StateStopping })
-	case KindTeardown:
-		res.clean = res.reason == ReasonNone
-		scheduleKill(s.o.TeardownGrace)
-	case KindShutdown:
-		if res.reason == ReasonNone {
-			res.clean = true
-		}
-		scheduleKill(s.o.ShutdownGrace)
-	case KindLoginFailed, KindFatal:
-		if res.reason == ReasonNone || ev.Kind == KindFatal {
-			res.reason, res.detail = ev.Reason, ev.Line
-		}
-		res.clean = false
-		if ev.Kind == KindLoginFailed {
-			// The server stays up but never registers; no point waiting.
-			if s.o.DeviceLinked {
-				killGroup("login was rejected: device sign-in only works when the EchoVRCE account has no password; run /reset-password in the Echo VR Lounge Discord, then restart")
-			} else {
-				killGroup("login was rejected (check the Discord ID and password)")
+			if ev.ip != "" {
+				st.PublicIP = ev.ip
 			}
+			st.ServerID, st.Reason, st.LastError = ev.id, "", ""
+			st.Registrations++
+			if again {
+				st.ServerDBReconnects++
+			}
+			if st.ServerDB != "connected" {
+				st.ServerDB, st.ServerDBSince = "connected", time.Now().UTC()
+			}
+		})
+		if !again {
+			s.logf("%s registered as %s:%d", strings.TrimPrefix(ReadyMarker, "[evr] "), ev.ip, s.o.Port)
 		}
-	}
-	if s.o.OnEvent != nil {
-		s.o.OnEvent(ev, s.Status())
+	case kindUnreachable:
+		s.update(func(st *status.Status) {
+			if st.ServerDB != "disconnected" {
+				st.ServerDB, st.ServerDBSince = "disconnected", time.Now().UTC()
+			}
+		})
+	case kindSignedOut:
+		res.reason, res.detail = ReasonSignIn, ev.text
+	case kindNoGuild:
+		s.logf("the host account has the server host role in none of the guilds: the server registers but gets no matches. Ask a guild's admin for the role")
 	}
 }
 
-// resolveRuntime returns the DLL to use; "current" is re-read on every start so
-// a runtime update takes effect at the next match boundary.
-func (s *Supervisor) resolveRuntime() (dll, version string, err error) {
-	dir := filepath.Join(s.o.NevrDir, s.o.Runtime)
-	version = s.o.Runtime
-	if real, err := filepath.EvalSymlinks(dir); err == nil {
-		version = filepath.Base(real)
-		dir = real
-	}
-	dll = filepath.Join(dir, "BugSplat64.dll")
-	if _, err := os.Stat(dll); err != nil {
-		return "", version, fmt.Errorf("nevr-runtime %s is not installed: %w", s.o.Runtime, err)
-	}
-	return dll, version, nil
-}
-
-func (s *Supervisor) seedPrefix() error {
-	marker := filepath.Join(s.prefix(), ".evr-seeded")
-	if _, err := os.Stat(marker); err == nil {
-		return s.repairPrefix()
-	}
-	if err := os.MkdirAll(s.prefix(), 0o755); err != nil {
-		return err
-	}
-	if s.o.PrefixTemplate != "" {
-		out, err := exec.Command("cp", "-a", s.o.PrefixTemplate+"/.", s.prefix()+"/").CombinedOutput()
-		if err != nil {
-			return fmt.Errorf("copy %s: %v: %s", s.o.PrefixTemplate, err, out)
-		}
-	}
-	if err := os.WriteFile(marker, nil, 0o644); err != nil {
-		return err
-	}
-	return s.repairPrefix()
-}
-
-// prefixRegistryKey is one of the keys Wine's setup (wine.inf) writes. The
-// image's template lost its registry up to v2.1.0 (wineserver was not waited
-// for), yet its .update-timestamp tells Wine the setup ran, so Wine never runs
-// it: nevr-runtime 6.x's host then cannot check the runtime's signature
-// (exit 78, "does not parse as PKCS#7").
-const prefixRegistryKey = `[Software\\Microsoft\\Cryptography\\OID`
-
-func prefixComplete(prefix string) bool {
-	b, err := os.ReadFile(filepath.Join(prefix, "system.reg"))
-	return err == nil && bytes.Contains(b, []byte(prefixRegistryKey))
-}
-
-// repairPrefix runs Wine's setup in a prefix that is marked as set up but has
-// no registry from it.
-func (s *Supervisor) repairPrefix() error {
-	if _, err := os.Stat(filepath.Join(s.prefix(), ".update-timestamp")); err != nil || prefixComplete(s.prefix()) {
-		return nil
-	}
-	s.logf("the Wine prefix has no registry (made from an older image): running Wine's setup once")
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Minute)
-	defer cancel()
-	env := append(os.Environ(), "WINEPREFIX="+s.prefix(), "WINEDEBUG=-all", "WINEDLLOVERRIDES=mscoree,mshtml=")
-	boot := exec.CommandContext(ctx, s.o.Wine, "wineboot", "-u")
-	boot.Env = env
-	out, err := boot.CombinedOutput()
+// follow reads the status file and keeps the state, match.json and
+// match-history.json up to date.
+func (s *Supervisor) follow(tr *match.Tracker) {
+	ss, err := match.ReadServerStatus(s.serverStatusPath())
 	if err != nil {
-		return fmt.Errorf("wineboot -u: %v: %s", err, bytes.TrimSpace(out))
+		return // not written yet
 	}
-	// The registry reaches system.reg when the prefix's wineserver exits.
-	wait := exec.CommandContext(ctx, "wineserver", "-w")
-	wait.Env = env
-	_ = wait.Run()
-	if !prefixComplete(s.prefix()) {
-		return errors.New("Wine's setup did not write the registry (system.reg)")
+	var cur *match.Session
+	for _, sv := range ss.Servers {
+		if sv.Session != nil && (cur == nil || sv.Port == s.o.Port) {
+			cur = sv.Session
+		}
 	}
-	return nil
+	if cur == nil {
+		s.finish(tr)
+		if st := s.Status(); st.State == status.StateInSession {
+			s.update(func(st *status.Status) {
+				st.State, st.Session, st.GameType, st.Map, st.Players = status.StateRegistered, "", "", "", 0
+			})
+		}
+		return
+	}
+	if tr.Active() && tr.Session() != cur.Lobby {
+		s.finish(tr)
+	}
+	tr.Observe(cur, time.Now())
+	m := tr.Match()
+	if st := s.Status(); st.Session != m.SessionID || st.Map != m.Map || st.GameType != m.GameType || st.Players != m.Players {
+		s.update(func(st *status.Status) {
+			if st.Session != m.SessionID {
+				st.SessionsTotal++
+			}
+			if st.State != status.StateStopping {
+				st.State = status.StateInSession
+			}
+			st.Session, st.GameType, st.Map, st.Players = m.SessionID, m.GameType, m.Map, m.Players
+		})
+	}
+	if err := match.WriteMatch(s.o.Home, m); err != nil {
+		s.logf("cannot write %s: %v", match.FileName, err)
+	}
 }
 
-func (s *Supervisor) wineserverKill() {
-	cmd := exec.Command("wineserver", "-k")
-	cmd.Env = append(os.Environ(), "WINEPREFIX="+s.prefix())
-	_ = cmd.Run()
+func (s *Supervisor) finish(tr *match.Tracker) {
+	sum, ok := tr.Finish(time.Now())
+	if !ok {
+		return
+	}
+	if err := match.WriteMatch(s.o.Home, tr.Match()); err != nil {
+		s.logf("cannot write %s: %v", match.FileName, err)
+	}
+	if match.IsLobby(sum.GameType) {
+		return // a social lobby is no match
+	}
+	if err := match.AppendHistory(s.o.Home, sum); err != nil {
+		s.logf("cannot write %s: %v", match.HistoryFile, err)
+	}
+}
+
+// switchVersion ends the server once it is empty when another version is
+// wanted now; the loop then starts that one.
+func (s *Supervisor) switchVersion(running string) {
+	_, want, err := s.resolve()
+	if err != nil || want == running {
+		return
+	}
+	if s.drain() {
+		s.logf("Echo-RS %s is wanted now (running %s): switching once nobody plays here", want, running)
+	}
+}
+
+// drain asks the server to take nobody new and end once it is empty; it
+// reports whether it did so just now.
+func (s *Supervisor) drain() bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.stdin == nil || s.drained {
+		return false
+	}
+	_, err := io.WriteString(s.stdin, "drain\n")
+	s.drained = err == nil
+	return s.drained
 }
 
 func (s *Supervisor) heartbeat(ctx context.Context) {
@@ -689,8 +640,8 @@ func (s *Supervisor) heartbeat(ctx context.Context) {
 	}
 }
 
-// Restart asks the running game to shut down gracefully; the loop starts a
-// new one (immediately if it was waiting in backoff).
+// Restart ends the running server now; the loop starts it again (at once if it
+// was waiting to).
 func (s *Supervisor) Restart() {
 	s.mu.Lock()
 	p := s.proc
@@ -735,43 +686,30 @@ func (s *Supervisor) watchControl(ctx context.Context) {
 }
 
 func (s *Supervisor) command(text string) {
-	cmd := strings.Join(strings.Fields(strings.ToLower(text)), " ")
-	switch cmd {
-	case "api", "api status":
-		st := s.Status()
-		s.logf("match stats API: %s (setting: %s)", orDefault(st.SessionAPI, "not started"), status.OnOff(match.LoadSettings(s.o.Home).APIOn()))
-		return
-	case "api on", "api off":
-		s.setAPI(cmd == "api on")
-		return
-	case "telemetry", "telemetry status":
-		st := s.Status()
-		tc := s.tele.Stats()
-		s.logf("telemetry: %s, connected %v, %d records (setting: %s)", orDefault(st.Telemetry, "not started"), st.TelemetryConnected, tc.Envelopes,
-			status.OnOff(match.LoadSettings(s.o.Home).TelemetryOn()))
-		return
-	case "telemetry on", "telemetry off":
-		s.setTelemetry(cmd == "telemetry on")
-		return
-	}
-	switch cmd {
+	switch cmd := strings.ToLower(strings.TrimSpace(text)); cmd {
 	case "":
 	case "status":
 		st := s.Status()
-		s.logf("state=%s port=%d ip=%s runtime=%s sessions=%d restarts=%d %s", st.State, st.Port, st.PublicIP, st.RuntimeVersion, st.SessionsTotal, st.Restarts, st.LastError)
+		s.logf("state=%s port=%d ip=%s version=%s players=%d sessions=%d restarts=%d %s", st.State, st.Port, st.PublicIP, st.RuntimeVersion, st.Players, st.SessionsTotal, st.Restarts, st.LastError)
 	case "restart":
 		s.logf("restart requested")
 		s.Restart()
+	case "drain":
+		if s.drain() {
+			s.logf("restarting once nobody plays here")
+		} else {
+			s.logf("nothing to do: the server isn't running or already waits to restart")
+		}
+	case "sign-out":
+		if err := auth.Forget(s.o.Home); err != nil {
+			s.logf("cannot drop the sign-in: %v", err)
+			return
+		}
+		s.logf("signed out; restarting to ask for a new code")
+		s.Restart()
 	case "help":
-		s.logf("commands: status, restart, api on|off|status (match stats), telemetry on|off|status (play-by-play from nevr-runtime), help (stop with the panel's stop button or Ctrl+C)")
+		s.logf("commands: status, restart, drain (restart once nobody plays here), sign-out (sign in with another account), help (stop with the panel's stop button or Ctrl+C)")
 	default:
-		s.logf("unknown command %q (try: status, restart, api on|off, help)", strings.TrimSpace(text))
+		s.logf("unknown command %q (try: status, restart, drain, sign-out, help)", cmd)
 	}
-}
-
-func orDefault(s, d string) string {
-	if s == "" {
-		return d
-	}
-	return s
 }
