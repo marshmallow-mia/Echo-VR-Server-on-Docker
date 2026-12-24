@@ -13,10 +13,12 @@ import (
 
 	"github.com/marshmallow-mia/Echo-VR-Server-on-Docker/v3/internal/core"
 	"github.com/marshmallow-mia/Echo-VR-Server-on-Docker/v3/internal/hostcfg"
+	"github.com/marshmallow-mia/Echo-VR-Server-on-Docker/v3/pkg/auth"
 )
 
 func initCmd(g *globals) *cobra.Command {
-	var answersFile, regions, guilds string
+	var answersFile, regions, guilds, discordID string
+	var passwordStdin bool
 	var an core.Answers
 	cmd := &cobra.Command{
 		Use:   "init",
@@ -24,12 +26,14 @@ func initCmd(g *globals) *cobra.Command {
 		Long: `Sets up everything in one go. Without flags in a terminal, the TUI wizard opens.
 For unattended installs pass --answers FILE (values may be ${ENV} references) or flags.
 
-Each server prints a link the first time it starts: open it and approve the
-server with your EchoVRCE host account. The server keeps the sign-in.
-evr-docker account status shows the links.
+Each server shows a link the first time it starts: open it and approve the
+server with your EchoVRCE host account (evr-docker account status lists them).
+To register without links, pass the account's Discord ID and, on stdin, its
+EchoVRCE password (not Discord's).
 
 Example:
   evr-docker init --servers 2 --start
+  echo "$PASSWORD" | evr-docker init --discord-id 1234 --password-stdin --servers 2 --start
   evr-docker init --servers 4 --regions eu-west --guilds 1234`,
 		RunE: func(cmd *cobra.Command, _ []string) error {
 			n := cmd.Flags().NFlag()
@@ -49,6 +53,16 @@ Example:
 			if fl.Changed("guilds") {
 				an.Guilds = splitList(guilds)
 			}
+			if fl.Changed("discord-id") != passwordStdin {
+				return errors.New("--discord-id and --password-stdin go together")
+			}
+			if passwordStdin {
+				p, err := readSecret("EchoVRCE password: ")
+				if err != nil {
+					return err
+				}
+				an.Account.DiscordID, an.Account.Password = discordID, p
+			}
 			if fl.Changed("servers") || answersFile == "" {
 				an.Servers = initServers
 			}
@@ -65,7 +79,8 @@ Example:
 	}
 	f := cmd.Flags()
 	f.StringVar(&answersFile, "answers", "", "YAML answers file for an unattended setup")
-	f.StringVar(&an.HTTPKey, "http-key", "", "EchoVRCE backend HTTP key (default: the public key)")
+	f.StringVar(&discordID, "discord-id", "", "Discord ID of the EchoVRCE host account")
+	f.BoolVar(&passwordStdin, "password-stdin", false, "read the host account's EchoVRCE password from stdin")
 	f.StringVar(&an.DataDir, "data-dir", "", "where Echo-RS versions and server data go (default /srv/echovr)")
 	f.StringVar(&an.Project, "project", "", "container name prefix (default evr; only for several setups on one host)")
 	f.StringVar(&an.Image, "image", "", "server image (default "+hostcfg.DefaultImage+")")
@@ -93,7 +108,7 @@ func isTerminal() bool {
 
 func doctorCmd(g *globals) *cobra.Command {
 	return &cobra.Command{
-		Use: "doctor", Short: "Check the host, sign-ins and ports",
+		Use: "doctor", Short: "Check the host, account and ports",
 		RunE: func(cmd *cobra.Command, _ []string) error {
 			a, err := g.app()
 			if err != nil && !errors.Is(err, hostcfg.ErrNotInitialized) {
@@ -316,8 +331,8 @@ func runtimeCmd(g *globals) *cobra.Command {
 }
 
 func accountCmd(g *globals) *cobra.Command {
-	cmd := &cobra.Command{Use: "account", Short: "The servers' EchoVRCE sign-ins",
-		Long: "Each server signs in on its own: it prints a link the first time it starts,\nand keeps the sign-in once you approved it with your EchoVRCE host account."}
+	cmd := &cobra.Command{Use: "account", Short: "How the servers sign in to EchoVRCE",
+		Long: "Each server signs in on its own: it shows a link the first time it starts and stays\nsigned in once you approved it with your EchoVRCE host account. With a stored Discord\nID and EchoVRCE password (account set) all servers use that account instead."}
 	cmd.AddCommand(&cobra.Command{
 		Use: "status", Aliases: []string{"ls"}, Short: "Show which servers are signed in, and the links to approve",
 		RunE: func(cmd *cobra.Command, _ []string) error {
@@ -325,31 +340,86 @@ func accountCmd(g *globals) *cobra.Command {
 			if err != nil {
 				return err
 			}
-			list, err := a.SignIns(cmd.Context())
-			if err != nil {
-				return err
-			}
-			return g.print(list, func(w io.Writer) {
-				var rows [][]string
-				for _, s := range list {
-					state := "not signed in; start it to get its link"
-					switch {
-					case s.SignedIn:
-						state = "signed in"
-						if s.Username != "" {
-							state += " as " + s.Username
-						}
-					case s.URL != "":
-						state = "approve at " + s.URL
-					}
-					rows = append(rows, []string{s.Server, state})
+			acc := a.Secrets.Account()
+			if acc.Password == "" {
+				list, err := a.SignIns(cmd.Context())
+				if err != nil {
+					return err
 				}
-				g.table("SERVER\tSIGN-IN", rows)
+				return g.print(list, func(w io.Writer) {
+					var rows [][]string
+					for _, s := range list {
+						rows = append(rows, []string{s.Server, s.Text()})
+					}
+					g.table("SERVER\tSIGN-IN", rows)
+				})
+			}
+			res := struct {
+				DiscordID string `json:"discord_id,omitempty"`
+				Username  string `json:"username,omitempty"`
+				SignedIn  bool   `json:"signed_in"`
+				Error     string `json:"error,omitempty"`
+			}{DiscordID: acc.DiscordID}
+			name, err := core.CheckAccount(cmd.Context(), acc)
+			if err != nil {
+				res.Error = err.Error()
+			} else {
+				res.Username, res.SignedIn = name, true
+			}
+			return g.print(res, func(w io.Writer) {
+				if res.SignedIn {
+					fmt.Fprintf(w, "signed in as %s (Discord ID %s)\n", res.Username, res.DiscordID)
+				} else {
+					fmt.Fprintf(w, "%s\n", res.Error)
+				}
 			})
 		},
 	})
+	var discordID string
+	set := &cobra.Command{
+		Use: "set", Short: "Sign all servers in with a Discord ID and EchoVRCE password", Args: cobra.NoArgs,
+		Long:    "Checks the account with EchoVRCE, stores it (readable by root only) and gives it\nto the servers, each one after its current match. The password is asked for, or\nread from stdin when something is piped in.",
+		Example: `  echo "$PASSWORD" | evr-docker account set --discord-id 1234`,
+		RunE: func(cmd *cobra.Command, _ []string) error {
+			a, err := g.app()
+			if err != nil {
+				return err
+			}
+			if discordID == "" {
+				discordID = a.Secrets.Account().DiscordID
+			}
+			if err := auth.ValidDiscordID(discordID); err != nil {
+				return fmt.Errorf("--discord-id: %w", err)
+			}
+			p, err := readSecret("EchoVRCE password: ")
+			if err != nil {
+				return err
+			}
+			_, err = a.SetAccount(cmd.Context(), auth.Account{DiscordID: discordID, Password: p}, func(s string) { g.say("%s", s) })
+			return err
+		},
+	}
+	set.Flags().StringVar(&discordID, "discord-id", "", "Discord ID of the host account (default: the stored one)")
+	cmd.AddCommand(set)
 	cmd.AddCommand(&cobra.Command{
-		Use: "sign-out NAME...", Short: "Forget a server's sign-in, so it asks for a new approval", Args: cobra.MinimumNArgs(1),
+		Use: "forget", Short: "Remove the stored account", Args: cobra.NoArgs,
+		RunE: func(_ *cobra.Command, _ []string) error {
+			a, err := g.app()
+			if err != nil {
+				return err
+			}
+			if !g.confirm("Remove the stored EchoVRCE account? Each server then asks for a link to be approved.") {
+				return errors.New("cancelled (use --yes)")
+			}
+			if err := a.ForgetAccount(); err != nil {
+				return err
+			}
+			g.say("removed; running servers keep it until `evr-docker server apply`")
+			return nil
+		},
+	})
+	cmd.AddCommand(&cobra.Command{
+		Use: "sign-out NAME...", Short: "Forget a server's own sign-in, so it asks for a new approval", Args: cobra.MinimumNArgs(1),
 		RunE: func(cmd *cobra.Command, args []string) error {
 			a, err := g.app()
 			if err != nil {
@@ -387,7 +457,7 @@ func configCmd(g *globals) *cobra.Command {
 				return err
 			}
 			fmt.Fprintf(g.out, "# %s\n%s", a.Cfg.Path(), b)
-			for _, k := range []string{hostcfg.SecretHTTPKey, hostcfg.SecretWebhook} {
+			for _, k := range []string{hostcfg.SecretDiscordID, hostcfg.SecretPassword, hostcfg.SecretWebhook} {
 				state := "not set"
 				if a.Secrets[k] != "" {
 					state = "set"

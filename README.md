@@ -23,9 +23,12 @@ and opens the setup wizard. The wizard asks for:
 - how many servers to run and their first UDP port (default 6792);
 - the address to publish them on, and their regions.
 
-It then downloads and verifies Echo-RS and starts the servers. **Each server prints a link the first time it starts:**
-open it and approve the server with your EchoVRCE host account. The dashboard shows the links too. A link runs out after
-5 minutes and the server then shows a new one; once approved, the server keeps its sign-in, so restarts don't ask again.
+It then downloads and verifies Echo-RS and starts the servers. **Each server shows a link the first time it starts**: open it,
+sign in with your EchoVRCE host account and approve the server. It stays signed in. The dashboard and
+`evr-docker account status` show the links; one runs out after five minutes and a new one follows.
+
+You can use your Discord ID and **EchoVRCE password** (the one of your EchoVRCE account, not Discord's) for all servers instead:
+`c`, then `p` in the dashboard, or `evr-docker account set`. They are stored in `/etc/evr-docker/secrets.env`, which only root can read.
 
 Run `evr-docker` again at any time to open the dashboard.
 
@@ -37,8 +40,10 @@ match. Set `image:` in `config.yaml` to pin a different one.
 Unattended:
 
 ```sh
-sudo evr-docker init --servers 2 --regions euw
-evr-docker account status      # each server's link to approve
+sudo evr-docker init --servers 2 --regions euw --start
+sudo evr-docker account status      # the links to approve
+# with a password instead of links:
+echo "$PASSWORD" | sudo evr-docker init --discord-id 1234 --password-stdin --servers 2 --regions euw --start
 # or: sudo evr-docker init --answers answers.yaml   (values may be ${ENV} references)
 ```
 
@@ -47,8 +52,9 @@ evr-docker account status      # each server's link to approve
 `sudo evr-docker update apply self` moves a host to 3.x. Your servers keep their names, ports, regions and guilds; each one
 moves to Echo-RS after its current match.
 
-- **Sign-in:** a server that signed in by a link takes that sign-in over. One that used the Discord ID and password, or
-  whose old sign-in is no longer accepted, shows a new link: `evr-docker account status` lists them.
+- **Sign-in:** if 2.x used your Discord ID and EchoVRCE password, there is nothing to do. Servers that signed in by a link
+  try the sign-in they have; if EchoVRCE no longer takes it, they show a new link to approve (`c` in the dashboard, or
+  `sudo evr-docker account status`).
 - **Tick rate:** Echo-RS runs at 10 to 240 frames a second. Higher values become 240.
 - **Versions:** channels, pins and versions were nEVR's, so every server starts on Echo-RS's `stable` channel.
 - **Gone:** the empty-server timeout, the publisher lock, `server api`, `server telemetry`, and the live positions and
@@ -63,14 +69,15 @@ moves to Echo-RS after its current match.
 /srv/echovr/
   echo-rs/v0.8.4/          one Echo-RS release, checksum-verified
   echo-rs/current → v0.8.4 switched by updates; servers follow once nobody plays on them
-  instances/<name>/        each server's own files: sign-in, status.json, matches
+  instances/<name>/        each server's own files: status.json, its sign-in, matches
 /etc/evr-docker/config.yaml  settings (edit by hand or with evr-docker)
-/etc/evr-docker/secrets.env  webhook (mode 0600)
+/etc/evr-docker/secrets.env  EchoVRCE account and webhook (mode 0600)
 ```
 
 - **`evr-supervisor`** runs inside each container. It signs the server in, starts Echo-RS, follows its log and status,
   and restarts it when it ends. When another version is wanted, the server takes no new match and switches once it is empty.
-- **One sign-in per server.** Echo-RS renews the sign-in in `account.json` by itself, so two servers can't share one.
+- **Each server has its own sign-in** (`account.json`, readable by its user only), which Echo-RS renews. Never copy it to a
+  second server. A stored password is given to the servers in their environment, so it is in no process list and no log.
 - **Ports are published 1:1**, and the game port must also be forwarded 1:1 (UDP, same number outside and inside). The
   backend registers a server at the address it connects from and the port it uses; a forwarded port with a
   different number would point players at the wrong place.
@@ -89,8 +96,8 @@ and how many matches and restarts it has had.
 | `A` | apply the configuration (after editing `config.yaml` by hand) |
 | `U` | updates of evr-docker and Echo-RS: install, pick a version, settings |
 | `u` | Echo-RS versions: install (`enter`), roll back (`b`), delete (`x`), check for and roll out an update (`u`), update settings (`c`) |
-| `c` | sign-ins: which servers are signed in, the links to approve, `o` signs one out |
-| `D` | doctor: checks of Docker, disk, Echo-RS, sign-ins, ports, public IP, with the key that fixes each |
+| `c` | the EchoVRCE sign-ins and the links to approve; `p` uses a password for all servers |
+| `D` | doctor: checks of Docker, disk, Echo-RS, the account, ports, public IP, with the key that fixes each |
 | `m` | more: alerts and the background service, number of servers, show or edit the configuration, a compose file, moving a v1 installation |
 
 ## Commands
@@ -114,7 +121,9 @@ evr-docker runtime ls|install [TAG] [--use]|use TAG|rollback|remove TAG|unmark T
 evr-docker runtime use TAG            keep the servers on a version (also: rollback, install TAG --use)
 evr-docker runtime channel stable|beta|pinned TAG   the Echo-RS channel to follow
 evr-docker account status             which servers are signed in, and the links to approve
-evr-docker account sign-out NAME      sign a server in with another account
+evr-docker account sign-out NAME      forget a server's sign-in, so it asks again
+evr-docker account set --discord-id ID   use a password for all servers (asks for it, or reads it from stdin)
+evr-docker account forget             remove the password; servers use links again
 evr-docker agent install|uninstall|run|webhook URL   metrics, Discord alerts, automatic updates
 evr-docker update [check|ls|apply|settings]   evr-docker itself and Echo-RS
 evr-docker migrate detect|run         take over a v1 (bash run.sh) installation
@@ -174,7 +183,8 @@ Nothing here requires `evr-docker` at run time.
 
 - `m` → Write a docker-compose file (or `evr-docker export compose`) writes a plain compose file. The image `ghcr.io/marshmallow-mia/echovr-server` is
   configured only through environment variables (`evr-supervisor -h` lists them). It brings its own
-  Echo-RS; mount a writable directory at `/home/container` for the sign-in.
+  Echo-RS; mount a writable directory at `/home/container`, which also keeps the sign-in, and open the link in its log
+  (or set `EVR_DISCORD_ID` and `EVR_PASSWORD`). The compose file reads a stored password from `secrets.env` and needs Docker Compose 2.30 or newer.
 - `/etc/evr-docker/config.yaml` can be edited by hand. `evr-docker config edit` validates it, and `server apply` applies it.
 
 ## Moving from v1
@@ -190,7 +200,7 @@ sudo evr-docker migrate run
 ```
 
 The old servers are replaced, not taken over: evr-docker removes the old containers and creates a new server for each on
-the same port. Each new server shows its own link to approve. The game files are not needed any more. The old update cron job is disabled.
+the same port. Each new server shows its own link to approve (`c` in the dashboard). The game files are not needed any more. The old update cron job is disabled.
 
 Once the new servers run:
 
@@ -204,14 +214,14 @@ it asks for each part, and `--yes` alone deletes nothing.
 
 ## Troubleshooting
 
-- The doctor (`D`, or `evr-docker doctor`) checks Docker, LXC settings, disk, Echo-RS, the sign-ins, port conflicts and the public IP.
+- The doctor (`D`, or `evr-docker doctor`) checks Docker, LXC settings, disk, Echo-RS, the account, port conflicts and the public IP.
+- A server **to approve** waits for you to open its link (`c` in the dashboard).
 - A server in **failed** state shows the reason in the dashboard and in `server status`. Common ones:
-  - `registration_failed`: EchoVRCE did not take the server in time; check the 1:1 port forward.
-  - `sign_in`: the server could not get a sign-in link from EchoVRCE; it tries again.
+  - `registration_failed`: EchoVRCE refused the server or did not take it in time; check the 1:1 port forward.
+  - `sign_in`: EchoVRCE can't be asked for a link right now, or does not accept the stored Discord ID and password. Set them
+    with `evr-docker account set`, or go back to links with `evr-docker account forget`.
   - `invalid_config`: the Echo-RS version it should run is not installed.
 - A server that registers but gets no matches: the host account needs the server host role in a guild. The console says so.
-- A server in **approve code** state waits for its sign-in: open the link in the dashboard or in
-  `evr-docker server logs NAME` and approve it with the host account.
 - Under Proxmox LXC, Docker needs `nesting=1,keyctl=1`.
 
 ## Building
@@ -223,7 +233,7 @@ docker build -f image/Dockerfile -t echovr-server:dev .
 ```
 
 `pkg/` holds the shared packages, which the Pterodactyl product also uses: Echo-RS releases, the EchoVRCE
-sign-in, the supervisor, status, metrics, alerts, updates and TUI widgets.
+account, the supervisor, status, metrics, alerts, updates and TUI widgets.
 
 ## License
 

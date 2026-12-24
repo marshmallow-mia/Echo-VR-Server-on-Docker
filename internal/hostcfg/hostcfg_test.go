@@ -1,6 +1,7 @@
 package hostcfg
 
 import (
+	"github.com/marshmallow-mia/Echo-VR-Server-on-Docker/v3/pkg/auth"
 	"os"
 	"path/filepath"
 	"strings"
@@ -117,11 +118,18 @@ func TestPinStays(t *testing.T) {
 	}
 }
 
-// The backend key keeps working under its 2.x name; the old account does not
-// reach the servers.
-func TestGameEnv(t *testing.T) {
+// The account of evr-docker 2.x keeps working, and a new one replaces it.
+func TestAccount(t *testing.T) {
 	s := Secrets{"NEVR_HTTP_KEY": "k", "NEVR_PASSWORD": "p", "NEVR_DISCORD_ID": "1"}
-	if env := strings.Join(s.GameEnv(), " "); env != "EVR_HTTP_KEY=k" {
+	if env := strings.Join(s.GameEnv(), " "); env != "EVR_DISCORD_ID=1 EVR_PASSWORD=p" {
 		t.Errorf("env %s", env)
+	}
+	s.SetAccount(auth.Account{DiscordID: "2", Password: "q"})
+	if env := strings.Join(s.GameEnv(), " "); env != "EVR_DISCORD_ID=2 EVR_PASSWORD=q" || s["NEVR_PASSWORD"] != "" {
+		t.Errorf("env %s, %v", env, s)
+	}
+	s.SetAccount(auth.Account{})
+	if len(s.GameEnv()) != 0 {
+		t.Errorf("env %v", s.GameEnv())
 	}
 }

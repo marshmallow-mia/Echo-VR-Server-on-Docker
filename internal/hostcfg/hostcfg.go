@@ -15,6 +15,7 @@ import (
 
 	"gopkg.in/yaml.v3"
 
+	"github.com/marshmallow-mia/Echo-VR-Server-on-Docker/v3/pkg/auth"
 	"github.com/marshmallow-mia/Echo-VR-Server-on-Docker/v3/pkg/echors"
 	"github.com/marshmallow-mia/Echo-VR-Server-on-Docker/v3/pkg/instance"
 	"github.com/marshmallow-mia/Echo-VR-Server-on-Docker/v3/pkg/updates"
@@ -43,9 +44,12 @@ const (
 
 // Secret names in secrets.env.
 const (
-	SecretWebhook = "EVR_DISCORD_WEBHOOK"
-	SecretHTTPKey = "EVR_HTTP_KEY"
-	oldHTTPKey    = "NEVR_HTTP_KEY" // its name in evr-docker 2.x
+	SecretWebhook   = "EVR_DISCORD_WEBHOOK"
+	SecretDiscordID = "EVR_DISCORD_ID"
+	SecretPassword  = "EVR_PASSWORD" // the EchoVRCE account's
+	// Their names in evr-docker 2.x.
+	oldDiscordID = "NEVR_DISCORD_ID"
+	oldPassword  = "NEVR_PASSWORD"
 )
 
 // ConfigVersion is the format config.yaml is written in: 2 came with Echo-RS
@@ -386,7 +390,7 @@ func (s Secrets) Save(dir string) error {
 	}
 	sort.Strings(keys)
 	var b strings.Builder
-	b.WriteString("# evr-docker secrets (mode 0600). Discord webhook and backend key.\n")
+	b.WriteString("# evr-docker secrets (mode 0600). Discord webhook and EchoVRCE account.\n")
 	for _, k := range keys {
 		if strings.ContainsAny(s[k], "\n\r") {
 			return fmt.Errorf("secret %s contains a line break", k)
@@ -396,14 +400,44 @@ func (s Secrets) Save(dir string) error {
 	return writeAtomic(filepath.Join(dir, "secrets.env"), []byte(b.String()), 0o600)
 }
 
+// Account is the EchoVRCE account the servers register with, under its 2.x
+// names too.
+func (s Secrets) Account() auth.Account {
+	first := func(keys ...string) string {
+		for _, k := range keys {
+			if v := s[k]; v != "" {
+				return v
+			}
+		}
+		return ""
+	}
+	return auth.Account{DiscordID: first(SecretDiscordID, oldDiscordID), Password: first(SecretPassword, oldPassword)}
+}
+
+// SetAccount stores the account, or forgets it when a is empty.
+func (s Secrets) SetAccount(a auth.Account) {
+	for _, k := range []string{SecretDiscordID, SecretPassword, oldDiscordID, oldPassword} {
+		delete(s, k)
+	}
+	if a.DiscordID != "" {
+		s[SecretDiscordID] = a.DiscordID
+	}
+	if a.Password != "" {
+		s[SecretPassword] = a.Password
+	}
+}
+
 // GameEnv returns the secrets a server's container needs.
 func (s Secrets) GameEnv() []string {
-	for _, k := range []string{SecretHTTPKey, oldHTTPKey} {
-		if v := s[k]; v != "" {
-			return []string{SecretHTTPKey + "=" + v}
-		}
+	var env []string
+	a := s.Account()
+	if a.DiscordID != "" {
+		env = append(env, SecretDiscordID+"="+a.DiscordID)
 	}
-	return nil
+	if a.Password != "" {
+		env = append(env, SecretPassword+"="+a.Password)
+	}
+	return env
 }
 
 func writeAtomic(path string, data []byte, mode os.FileMode) error {

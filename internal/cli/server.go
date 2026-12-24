@@ -14,6 +14,7 @@ import (
 	"github.com/marshmallow-mia/Echo-VR-Server-on-Docker/v3/internal/core"
 	"github.com/marshmallow-mia/Echo-VR-Server-on-Docker/v3/internal/hostcfg"
 	"github.com/marshmallow-mia/Echo-VR-Server-on-Docker/v3/pkg/instance"
+	"github.com/marshmallow-mia/Echo-VR-Server-on-Docker/v3/pkg/status"
 )
 
 // settingsFlags binds instance settings to flags; only changed flags apply.
@@ -68,14 +69,17 @@ func serverCmd(g *globals) *cobra.Command {
 				return err
 			}
 			type row struct {
-				Name, State, Runtime, PublicIP, Session, Drift string
-				Port, Restarts, Sessions                       int
+				Name, State, Runtime, PublicIP, Session, Drift, Error, Approve string
+				Port, Restarts, Sessions                                       int
 			}
 			var rows []row
 			for _, s := range servers {
 				r := row{Name: s.Instance.Name, Port: s.Instance.Port, State: s.State(), Drift: s.Drift}
 				if s.Status != nil {
-					r.Runtime, r.Session = s.Status.RuntimeVersion, s.Status.Session
+					r.Runtime, r.Session, r.Error = s.Status.RuntimeVersion, s.Status.Session, s.Status.LastError
+					if s.Running() {
+						r.Approve = s.Status.SignInURL
+					}
 					if s.Status.PublicIP != "" {
 						r.PublicIP = fmt.Sprintf("%s:%d", s.Status.PublicIP, s.Status.Port)
 					}
@@ -93,6 +97,10 @@ func serverCmd(g *globals) *cobra.Command {
 					note := r.Drift
 					if note != "" {
 						note = "needs apply: " + note
+					} else if r.Approve != "" {
+						note = "approve: " + r.Approve
+					} else if r.State == string(status.StateFailed) || r.State == string(status.StateBackoff) {
+						note = r.Error
 					}
 					t = append(t, []string{r.Name, strconv.Itoa(r.Port), r.State, r.Runtime, r.PublicIP, strconv.Itoa(r.Sessions), strconv.Itoa(r.Restarts), note})
 				}
@@ -179,7 +187,7 @@ func serverCmd(g *globals) *cobra.Command {
 			return err
 		},
 	}
-	rm.Flags().BoolVar(&purge, "purge", false, "also delete the server's data (sign-in, matches)")
+	rm.Flags().BoolVar(&purge, "purge", false, "also delete the server's data (status, matches)")
 	cmd.AddCommand(rm)
 
 	var force bool
@@ -288,6 +296,9 @@ func serverCmd(g *globals) *cobra.Command {
 				if st := s.Status; st != nil {
 					fmt.Fprintf(w, "Since:     %s\nRuntime:   %s\nRegistered: %s\nMatches:   %d\nRestarts:  %d\n",
 						st.Since.Local().Format(time.DateTime), st.RuntimeVersion, orDash(st.PublicIP), st.SessionsTotal, st.Restarts)
+					if st.SignInURL != "" {
+						fmt.Fprintf(w, "Approve:   %s\n", st.SignInURL)
+					}
 					if st.LastError != "" {
 						fmt.Fprintf(w, "Last error: %s (%s)\n", st.LastError, st.Reason)
 					}

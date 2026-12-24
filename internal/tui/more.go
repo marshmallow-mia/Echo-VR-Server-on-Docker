@@ -33,7 +33,7 @@ func (m *model) menu() tea.Cmd {
 	f := huh.NewForm(huh.NewGroup(huh.NewSelect[string]().Title("What do you want to do?").Options(
 		huh.NewOption("Updates (evr-docker, Echo-RS)", "updates"),
 		huh.NewOption("Echo-RS versions", "runtime"),
-		huh.NewOption("EchoVRCE sign-ins", "account"),
+		huh.NewOption("EchoVRCE account", "account"),
 		huh.NewOption("Discord alerts and the background service", "alerts"),
 		huh.NewOption("Number of servers", "scale"),
 		huh.NewOption("Check the host (doctor)", "doctor"),
@@ -157,7 +157,7 @@ func (m *model) showConfig() {
 	} else {
 		b.WriteString(ui.Subtle.Render("# "+m.app.Cfg.Path()) + "\n" + string(out))
 	}
-	for _, k := range []string{hostcfg.SecretHTTPKey, hostcfg.SecretWebhook} {
+	for _, k := range []string{hostcfg.SecretDiscordID, hostcfg.SecretPassword, hostcfg.SecretWebhook} {
 		state := "not set"
 		if m.app.Secrets[k] != "" {
 			state = "set"
@@ -245,7 +245,7 @@ func legacySummary(l core.Legacy) string {
 	if l.GameDir != "" {
 		fmt.Fprintf(&b, "Old game files: %s (Echo-RS does not need them)\n", l.GameDir)
 	}
-	b.WriteString("Sign-in: each new server prints its own link to approve\n")
+	b.WriteString("Sign-in: each new server shows its own link to approve\n")
 	if l.CronFile != "" {
 		fmt.Fprintf(&b, "The old update cron job in %s is turned off.\n", l.CronFile)
 	}

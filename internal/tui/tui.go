@@ -101,8 +101,9 @@ type model struct {
 }
 
 type accountInfo struct {
-	servers []core.SignIn
-	err     error
+	servers             []core.SignIn // each server's own, without a stored password
+	discordID, username string
+	err                 error
 }
 
 func newModel(ctx context.Context, dir string) *model {
@@ -620,12 +621,12 @@ func (m *model) render() string {
 		detail = "\n" + ui.Subtle.Render(ui.Truncate("last error: "+s.Status.LastError, m.width-2))
 	}
 	detail += m.matchDetail()
-	detail += m.approvalDetail()
+	detail += m.accountDetail()
 	detail += m.updatesNotice()
 	return m.header() + "\n\n" + body + detail + "\n" + m.footer(
 		ui.K("enter", "logs"), ui.K("s", "start"), ui.K("x", "stop"), ui.K("r/R", "restart"),
 		ui.K("a", "add"), ui.K("e", "edit"), ui.K("d", "delete"), ui.K("A", "apply"),
-		ui.K("u", "Echo-RS"), ui.K("U", "updates"), ui.K("c", "sign-ins"), ui.K("m", "more"), ui.K("q", "quit"))
+		ui.K("u", "Echo-RS"), ui.K("U", "updates"), ui.K("c", "account"), ui.K("m", "more"), ui.K("q", "quit"))
 }
 
 // matchDetail describes the selected server's match.
@@ -647,8 +648,8 @@ func (m *model) matchDetail() string {
 	return "\n" + ui.Subtle.Render(ui.Truncate(s.Instance.Name+" "+line, m.width-2))
 }
 
-// approvalDetail names the servers that wait for their sign-in code.
-func (m *model) approvalDetail() string {
+// accountDetail shows the links of servers that wait for their approval.
+func (m *model) accountDetail() string {
 	var b strings.Builder
 	for _, s := range m.servers {
 		if s.State() != string(status.StateAwaitingApproval) {
@@ -658,7 +659,6 @@ func (m *model) approvalDetail() string {
 		if !s.Status.SignInExpires.IsZero() {
 			until = " by " + s.Status.SignInExpires.Local().Format("15:04")
 		}
-		// Never cut: the link is what the host opens.
 		b.WriteString("\n" + ui.Warning.Render(fmt.Sprintf("%s waits for its sign-in: approve it with the host account%s at ", s.Instance.Name, until)) + s.Status.SignInURL)
 	}
 	return b.String()

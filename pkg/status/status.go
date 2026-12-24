@@ -52,9 +52,6 @@ type Status struct {
 	Reason         string    `json:"reason,omitempty"`
 	LastError      string    `json:"last_error,omitempty"`
 	NextStart      time.Time `json:"next_start,omitzero"`
-	// SignInURL and SignInExpires are set in StateAwaitingApproval only.
-	SignInURL     string    `json:"sign_in_url,omitempty"`
-	SignInExpires time.Time `json:"sign_in_expires,omitzero"`
 	// GameType and Map describe the match in StateInSession (from the log).
 	GameType string `json:"game_type,omitempty"`
 	Map      string `json:"map,omitempty"`
@@ -62,6 +59,9 @@ type Status struct {
 	Players int `json:"players,omitempty"`
 	// Account is the EchoVRCE name the server signs in with.
 	Account string `json:"account,omitempty"`
+	// SignInURL and SignInExpires are set in StateAwaitingApproval only.
+	SignInURL     string    `json:"sign_in_url,omitempty"`
+	SignInExpires time.Time `json:"sign_in_expires,omitzero"`
 
 	// Health, from Echo-RS's log. ServerDB is the matchmaker's socket:
 	// "connected" or "disconnected" since ServerDBSince; ServerDBReconnects

@@ -14,6 +14,7 @@ import (
 	"github.com/marshmallow-mia/Echo-VR-Server-on-Docker/v3/internal/core"
 	"github.com/marshmallow-mia/Echo-VR-Server-on-Docker/v3/internal/docker"
 	"github.com/marshmallow-mia/Echo-VR-Server-on-Docker/v3/internal/hostcfg"
+	"github.com/marshmallow-mia/Echo-VR-Server-on-Docker/v3/pkg/auth"
 	"github.com/marshmallow-mia/Echo-VR-Server-on-Docker/v3/pkg/status"
 )
 
@@ -67,45 +68,44 @@ func run(cmd tea.Cmd) []tea.Msg {
 	return []tea.Msg{msg}
 }
 
-// The wizard says how servers sign in, uncut, and asks for no password.
+// The wizard says how servers sign in, uncut.
 func TestWizardExplainsTheSignIn(t *testing.T) {
 	v := ansi.Strip(wizardAccountPage(t))
-	if !strings.Contains(v, "Each server prints a link") || !strings.Contains(v, "The dashboard shows the links.") {
-		t.Errorf("the note is cut:\n%s", v)
-	}
-	if strings.Contains(strings.ToLower(v), "password") {
-		t.Errorf("the wizard asks for a password:\n%s", v)
-	}
-}
-
-func TestAccountScreen(t *testing.T) {
-	m := newModel(context.Background(), t.TempDir())
-	m.account = &accountInfo{servers: []core.SignIn{
-		{Server: "echo-1", SignedIn: true, Username: "host"},
-		{Server: "echo-2", URL: "https://echovrce.com/device?code=TEST"},
-		{Server: "echo-3"},
-	}}
-	v := ansi.Strip(m.renderAccount())
-	for _, want := range []string{"signed in as host", "approve it at https://echovrce.com/device?code=TEST", "start it to get its link"} {
+	for _, want := range []string{"shows a link", "EchoVRCE host account.", "press c in the dashboard"} {
 		if !strings.Contains(v, want) {
 			t.Errorf("no %q in:\n%s", want, v)
 		}
 	}
 }
 
-// A server waiting for its code shows the link on the dashboard.
-func TestDashboardShowsTheApprovalLink(t *testing.T) {
+func TestAccountScreen(t *testing.T) {
 	m := newModel(context.Background(), t.TempDir())
-	m.servers = []core.Server{{Instance: hostcfg.Instance{Name: "evr-1", Port: 6792},
-		Container: &docker.Container{State: "running", Created: time.Now().Add(-time.Minute)},
-		Status: &status.Status{State: status.StateAwaitingApproval, UpdatedAt: time.Now(),
-			SignInURL: "https://echovrce.com/device?code=TEST", SignInExpires: time.Now().Add(5 * time.Minute)}}}
-	m.refreshTable()
-	row := strings.Join(m.table.Rows()[0], " ")
-	if !strings.Contains(row, "approve code") || !strings.Contains(row, "https://echovrce.com/device?code=TEST") {
-		t.Errorf("row: %s", row)
+	m.account = &accountInfo{discordID: "100000000000000001", username: "host"}
+	if v := ansi.Strip(m.renderAccount()); !strings.Contains(v, "signed in as host") || !strings.Contains(v, "100000000000000001") {
+		t.Errorf("screen:\n%s", v)
 	}
-	if d := m.approvalDetail(); !strings.Contains(d, "https://echovrce.com/device?code=TEST") || !strings.Contains(d, "host account") {
+	m.account = &accountInfo{err: auth.ErrBadCredentials}
+	if v := ansi.Strip(m.renderAccount()); !strings.Contains(v, "did not accept") {
+		t.Errorf("screen:\n%s", v)
+	}
+}
+
+// The dashboard and the account screen show each waiting server's link.
+func TestLinksAreShown(t *testing.T) {
+	const url = "https://echovrce.com/login/device?code=TEST"
+	m := newModel(context.Background(), t.TempDir())
+	m.app = &core.App{Cfg: hostcfg.New(), Secrets: hostcfg.Secrets{}}
+	m.servers = []core.Server{{Instance: hostcfg.Instance{Name: "evr-1", Port: 6792}, Container: &docker.Container{State: "running"},
+		Status: &status.Status{State: status.StateAwaitingApproval, UpdatedAt: time.Now(), SignInURL: url, SignInExpires: time.Now().Add(5 * time.Minute)}}}
+	if d := ansi.Strip(m.accountDetail()); !strings.Contains(d, "evr-1 waits for its sign-in") || !strings.Contains(d, url) {
+		t.Errorf("detail: %q", d)
+	}
+	m.account = &accountInfo{servers: []core.SignIn{{Server: "evr-1", URL: url}, {Server: "evr-2", SignedIn: true, Username: "host"}}}
+	if v := ansi.Strip(m.renderAccount()); !strings.Contains(v, url) || !strings.Contains(v, "evr-2  signed in as host") {
+		t.Errorf("screen:\n%s", v)
+	}
+	m.servers[0].Status.State = status.StateRegistered
+	if d := m.accountDetail(); d != "" {
 		t.Errorf("detail: %q", d)
 	}
 }
