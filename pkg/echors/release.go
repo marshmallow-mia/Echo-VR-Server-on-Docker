@@ -1,5 +1,5 @@
 // Package echors finds, downloads and installs releases of Echo-RS
-// (github.com/echo-vrce/Echo-RS), the Echo VR game server.
+// (github.com/echovrce/Echo-RS), the Echo VR game server.
 package echors
 
 import (
@@ -14,7 +14,7 @@ import (
 )
 
 // DefaultRepo is the upstream repository.
-const DefaultRepo = "echo-vrce/Echo-RS"
+const DefaultRepo = "echovrce/Echo-RS"
 
 // Name is what the server is called in messages.
 const Name = "Echo-RS"

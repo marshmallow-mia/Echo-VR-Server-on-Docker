@@ -1,6 +1,6 @@
 # Echo VR Server on Docker
 
-Run Echo VR dedicated servers with [Echo-RS](https://github.com/echo-vrce/Echo-RS) on any Linux host with Docker (x86-64 or ARM64).
+Run Echo VR dedicated servers with [Echo-RS](https://github.com/echovrce/Echo-RS) on any Linux host with Docker (x86-64 or ARM64).
 Echo-RS is a game server of its own: no Echo VR files and no Wine are needed.
 `evr-docker` installs and manages them: a guided setup, a live dashboard in the terminal, and a command
 for everything the dashboard does.
@@ -238,4 +238,4 @@ account, the supervisor, status, metrics, alerts, updates and TUI widgets.
 ## License
 
 GNU General Public License v3.0. Echo VR is property of Meta / Ready At Dawn and is not included or needed.
-[Echo-RS](https://github.com/echo-vrce/Echo-RS) comes with its own licence, which the image and each installed release include.
+[Echo-RS](https://github.com/echovrce/Echo-RS) comes with its own licence, which the image and each installed release include.

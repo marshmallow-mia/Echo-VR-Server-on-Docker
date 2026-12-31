@@ -29,7 +29,7 @@ func releasesWith(t *testing.T, pre map[string]bool, tags ...string) *httptest.S
 	zips := map[string][]byte{}
 	var srv *httptest.Server
 	mux := http.NewServeMux()
-	mux.HandleFunc("/repos/echo-vrce/Echo-RS/releases", func(w http.ResponseWriter, r *http.Request) {
+	mux.HandleFunc("/repos/echovrce/Echo-RS/releases", func(w http.ResponseWriter, r *http.Request) {
 		var out []map[string]any
 		for _, tag := range tags {
 			var buf bytes.Buffer
