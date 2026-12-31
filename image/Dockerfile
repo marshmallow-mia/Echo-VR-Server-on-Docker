@@ -23,7 +23,7 @@ RUN set -eu; \
       arm64) zip=echo-rust-server-linux-arm64.zip; sum=$ECHO_RS_SHA256_ARM64 ;; \
       *) echo "Echo-RS has no server for $TARGETARCH" >&2; exit 1 ;; \
     esac; \
-    curl -fsSL -o /tmp/s.zip "https://github.com/echo-vrce/Echo-RS/releases/download/$ECHO_RS_VERSION/$zip"; \
+    curl -fsSL -o /tmp/s.zip "https://github.com/echovrce/Echo-RS/releases/download/$ECHO_RS_VERSION/$zip"; \
     echo "$sum  /tmp/s.zip" | sha256sum -c -; \
     d="/out/$ECHO_RS_VERSION"; mkdir -p "$d" /tmp/s; unzip -q /tmp/s.zip -d /tmp/s; \
     install -m 755 "$(find /tmp/s -type f -name echo-rust-server | head -1)" "$d/echo-rust-server"; \
